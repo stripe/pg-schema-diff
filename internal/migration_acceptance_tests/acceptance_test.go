@@ -40,6 +40,14 @@ type (
 		oldSchemaDDL []string
 		newSchemaDDL []string
 
+		// planApplySessionSetup is a list of statements run, in the same session, immediately before the plan's
+		// statements are applied. This is useful for asserting the plan is safe under non-default session settings,
+		// e.g., SET standard_conforming_strings = off.
+		//
+		// It deliberately does not use ALTER DATABASE ... SET: pg_dump adapts its output to the database's settings,
+		// which would make the post-migration dump differ textually from the expected dump.
+		planApplySessionSetup []string
+
 		// planFactory is used to generate the actual plan. This is useful for testing different plan generation paths
 		// outside of the normal path. If not specified, a plan will be generated using a default.
 		planFactory planFactory
@@ -179,7 +187,7 @@ func runTest(t *testing.T, tc acceptanceTestCase) {
 	assert.ElementsMatch(t, tc.expectedHazardTypes, getUniqueHazardTypesFromStatements(plan.Statements), prettySprintPlan(plan))
 
 	// Apply the plan
-	require.NoError(t, applyPlan(oldDb, plan), prettySprintPlan(plan))
+	require.NoError(t, applyPlan(oldDb, plan, tc.planApplySessionSetup), prettySprintPlan(plan))
 
 	// Make sure the pgdump after running the migration is the same as the
 	// pgdump from a database where we directly run the newSchemaDDL
@@ -227,13 +235,20 @@ func directlyRunDDLAndGetDump(t *testing.T, engine *pgengine.Engine, ddl []strin
 }
 
 func applyDDL(db *pgengine.DB, ddl []string) error {
+	return applyDDLWithSessionSetup(db, nil, ddl)
+}
+
+// applyDDLWithSessionSetup runs sessionSetup and then ddl, all on a single connection so session-level settings
+// apply to every statement in ddl.
+func applyDDLWithSessionSetup(db *pgengine.DB, sessionSetup []string, ddl []string) error {
 	conn, err := sql.Open("pgx", db.GetDSN())
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
+	conn.SetMaxOpenConns(1)
 
-	for _, stmt := range ddl {
+	for _, stmt := range append(append([]string{}, sessionSetup...), ddl...) {
 		_, err := conn.Exec(stmt)
 		if err != nil {
 			return fmt.Errorf("DDL:\n: %w"+stmt, err)
@@ -242,12 +257,12 @@ func applyDDL(db *pgengine.DB, ddl []string) error {
 	return nil
 }
 
-func applyPlan(db *pgengine.DB, plan diff.Plan) error {
+func applyPlan(db *pgengine.DB, plan diff.Plan, sessionSetup []string) error {
 	var ddl []string
 	for _, stmt := range plan.Statements {
 		ddl = append(ddl, stmt.ToSQL())
 	}
-	return applyDDL(db, ddl)
+	return applyDDLWithSessionSetup(db, sessionSetup, ddl)
 }
 
 func getUniqueHazardTypesFromStatements(statements []diff.Statement) []diff.MigrationHazardType {
