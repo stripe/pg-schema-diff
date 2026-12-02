@@ -1611,9 +1611,20 @@ func EscapeIdentifier(name string) string {
 // EscapeLiteral returns a safely escaped SQL string literal, enclosed in single
 // quotes. Single quotes within the value are doubled per the SQL standard, and
 // null bytes are stripped as they are not valid in PostgreSQL string literals.
+//
+// The result is interpreted identically regardless of the session's
+// standard_conforming_strings setting. When that setting is off, a backslash in a
+// plain '...' literal is an escape character (so `\'` does not terminate the
+// literal), which would let a value break out of the literal. To avoid this, a
+// value containing a backslash is emitted using the escape string syntax
+// (E'...') with each backslash doubled. This mirrors libpq's PQescapeLiteral.
 func EscapeLiteral(val string) string {
 	val = strings.ReplaceAll(val, string([]byte{0}), "")
-	return "'" + strings.ReplaceAll(val, "'", "''") + "'"
+	val = strings.ReplaceAll(val, "'", "''")
+	if !strings.Contains(val, `\`) {
+		return "'" + val + "'"
+	}
+	return "E'" + strings.ReplaceAll(val, `\`, `\\`) + "'"
 }
 
 // relOptionsToMap converts pg_catalog.pg_class.reloptions to a map.

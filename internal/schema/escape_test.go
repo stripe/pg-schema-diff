@@ -33,9 +33,44 @@ func TestEscapeLiteral(t *testing.T) {
 			expected: "''",
 		},
 		{
+			// A backslash is an escape character inside '...' when standard_conforming_strings=off,
+			// so any literal containing one must use E'...' with the backslash doubled. E'...' is
+			// interpreted identically regardless of the standard_conforming_strings setting.
 			name:     "value with backslash",
 			input:    `back\slash`,
-			expected: `'back\slash'`,
+			expected: `E'back\\slash'`,
+		},
+		{
+			name:     "value that is only a backslash",
+			input:    `\`,
+			expected: `E'\\'`,
+		},
+		{
+			name:     "value with trailing backslash",
+			input:    `trailing\`,
+			expected: `E'trailing\\'`,
+		},
+		{
+			name:     "value with consecutive backslashes",
+			input:    `a\\b`,
+			expected: `E'a\\\\b'`,
+		},
+		{
+			name:     "value with backslash and single quote",
+			input:    `it\'s`,
+			expected: `E'it\\''s'`,
+		},
+		{
+			// With standard_conforming_strings=off, `'\'' ...'` is parsed as: string `'` followed by
+			// attacker-controlled SQL. The backslash must be doubled so the quote stays inside the literal.
+			name:     "SQL injection attempt via backslash-quote",
+			input:    `\'); DROP TABLE foo; --`,
+			expected: `E'\\''); DROP TABLE foo; --'`,
+		},
+		{
+			name:     "backslash with null byte stripped",
+			input:    "a\\\x00b",
+			expected: `E'a\\b'`,
 		},
 		{
 			name:     "value with null byte stripped",

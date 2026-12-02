@@ -36,6 +36,16 @@ func TestEnumSQLGenerator_Add_EscapesLabels(t *testing.T) {
 			labels:      []string{"x'); COPY(SELECT 1)TO PROGRAM 'id'; --"},
 			expectedDDL: `CREATE TYPE "public"."color" AS ENUM ('x''); COPY(SELECT 1)TO PROGRAM ''id''; --')`,
 		},
+		{
+			name:        "label with backslash",
+			labels:      []string{`back\slash`, "plain"},
+			expectedDDL: `CREATE TYPE "public"."color" AS ENUM (E'back\\slash', 'plain')`,
+		},
+		{
+			name:        "SQL injection attempt via backslash-quote (standard_conforming_strings=off)",
+			labels:      []string{`\'); DROP TABLE foo; --`},
+			expectedDDL: `CREATE TYPE "public"."color" AS ENUM (E'\\''); DROP TABLE foo; --')`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stmts, err := gen.Add(schema.Enum{
@@ -102,4 +112,30 @@ func TestEnumSQLGenerator_Alter_EscapesBEFORE(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, stmts, 1)
 	assert.Equal(t, `ALTER TYPE "public"."status" ADD VALUE 'new''val' BEFORE 'it''s complicated'`, stmts[0].DDL)
+}
+
+func TestEnumSQLGenerator_Alter_EscapesBackslashes(t *testing.T) {
+	gen := &enumSQLGenerator{}
+
+	stmts, err := gen.Alter(enumDiff{
+		oldAndNew: oldAndNew[schema.Enum]{
+			old: schema.Enum{
+				SchemaQualifiedName: schema.SchemaQualifiedName{
+					SchemaName:  "public",
+					EscapedName: `"status"`,
+				},
+				Labels: []string{"active", `c:\dir`},
+			},
+			new: schema.Enum{
+				SchemaQualifiedName: schema.SchemaQualifiedName{
+					SchemaName:  "public",
+					EscapedName: `"status"`,
+				},
+				Labels: []string{"active", `\'); DROP TABLE foo; --`, `c:\dir`},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, stmts, 1)
+	assert.Equal(t, `ALTER TYPE "public"."status" ADD VALUE E'\\''); DROP TABLE foo; --' BEFORE E'c:\\dir'`, stmts[0].DDL)
 }
