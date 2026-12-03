@@ -1305,6 +1305,27 @@ func (csg *columnSQLVertexGenerator) Alter(diff columnDiff) ([]Statement, error)
 	var stmts []Statement
 	alterColumnPrefix := fmt.Sprintf("%s ALTER COLUMN %s", alterTablePrefix(csg.tableName), schema.EscapeIdentifier(newColumn.Name))
 
+	if newColumn.IsGenerated {
+		// Postgres has no portable way to turn an existing column into a generated column or to change a generated
+		// column's expression ("SET EXPRESSION" only exists in Postgres 17+). Return an error instead of silently
+		// producing a plan that leaves the old expression in place.
+		if !oldColumn.IsGenerated {
+			return nil, fmt.Errorf("making column %q a generated column: %w", newColumn.Name, ErrNotImplemented)
+		}
+		if oldColumn.GenerationExpression != newColumn.GenerationExpression {
+			return nil, fmt.Errorf("changing the generation expression of column %q from %q to %q: %w",
+				newColumn.Name, oldColumn.GenerationExpression, newColumn.GenerationExpression, ErrNotImplemented)
+		}
+	} else if oldColumn.IsGenerated {
+		// Turn the generated column into a regular column. The stored values are kept. This must happen before any
+		// default is set on the column, since a generated column cannot have a default.
+		stmts = append(stmts, Statement{
+			DDL:         fmt.Sprintf("%s DROP EXPRESSION", alterColumnPrefix),
+			Timeout:     statementTimeoutDefault,
+			LockTimeout: lockTimeoutDefault,
+		})
+	}
+
 	// Adding a "NOT NULL" constraint must come before updating a column to be an identity column, otherwise
 	// the add statement will fail because a column must be non-nullable to become an identity column.
 	if oldColumn.IsNullable != newColumn.IsNullable && !newColumn.IsNullable {
