@@ -212,6 +212,8 @@ An abridged list of unsupported migrations:
 - Types (Only enums are currently supported)
 - Renaming. The diffing library relies on names to identify the old and new versions of a table, index, etc. If you rename
 an object, it will be treated as a drop and an add
+- Changing a generated column's expression, or turning an existing column into a generated column. Plan generation
+returns an error for these. Turning a generated column into a regular column is supported
 
 # Contributing
 This project is in its early stages. We appreciate all the feature/bug requests we receive, but we have limited cycles

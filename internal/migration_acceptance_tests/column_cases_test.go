@@ -1370,6 +1370,136 @@ var columnAcceptanceTestCases = []acceptanceTestCase{
 		},
 		expectEmptyPlan: true,
 	},
+	{
+		name: "Change generated column expression",
+		oldSchemaDDL: []string{
+			`
+            CREATE TABLE t (
+                c INT,
+                g INT GENERATED ALWAYS AS (c * 2) STORED
+            );
+			`,
+		},
+		newSchemaDDL: []string{
+			`
+            CREATE TABLE t (
+                c INT,
+                g INT GENERATED ALWAYS AS (c * 3) STORED
+            );
+			`,
+		},
+		expectedPlanErrorIs:       diff.ErrNotImplemented,
+		expectedPlanErrorContains: `changing the generation expression of column "g"`,
+	},
+	{
+		name: "Change generated column expression on a partitioned table",
+		oldSchemaDDL: []string{
+			`
+            CREATE TABLE t (
+                id INT,
+                c INT,
+                g INT GENERATED ALWAYS AS (c * 2) STORED
+            ) PARTITION BY RANGE (id);
+            CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (0) TO (10);
+			`,
+		},
+		newSchemaDDL: []string{
+			`
+            CREATE TABLE t (
+                id INT,
+                c INT,
+                g INT GENERATED ALWAYS AS (c * 3) STORED
+            ) PARTITION BY RANGE (id);
+            CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (0) TO (10);
+			`,
+		},
+		expectedPlanErrorIs: diff.ErrNotImplemented,
+	},
+	{
+		name: "Make existing column a generated column",
+		oldSchemaDDL: []string{
+			`
+            CREATE TABLE t (
+                c INT,
+                g INT
+            );
+			`,
+		},
+		newSchemaDDL: []string{
+			`
+            CREATE TABLE t (
+                c INT,
+                g INT GENERATED ALWAYS AS (c * 2) STORED
+            );
+			`,
+		},
+		expectedPlanErrorIs:       diff.ErrNotImplemented,
+		expectedPlanErrorContains: `making column "g" a generated column`,
+	},
+	{
+		name: "Make generated column a regular column",
+		oldSchemaDDL: []string{
+			`
+            CREATE TABLE t (
+                c INT,
+                g INT GENERATED ALWAYS AS (c * 2) STORED
+            );
+			`,
+		},
+		newSchemaDDL: []string{
+			`
+            CREATE TABLE t (
+                c INT,
+                g INT
+            );
+			`,
+		},
+		expectedPlanDDL: []string{
+			"ALTER TABLE \"public\".\"t\" ALTER COLUMN \"g\" DROP EXPRESSION",
+		},
+	},
+	{
+		name: "Make generated column a regular column with a default and not null",
+		oldSchemaDDL: []string{
+			`
+            CREATE TABLE t (
+                c INT,
+                g INT GENERATED ALWAYS AS (c * 2) STORED
+            );
+			`,
+		},
+		newSchemaDDL: []string{
+			`
+            CREATE TABLE t (
+                c INT,
+                g INT NOT NULL DEFAULT 5
+            );
+			`,
+		},
+	},
+	{
+		name: "Make generated column on a partitioned table a regular column",
+		oldSchemaDDL: []string{
+			`
+            CREATE TABLE t (
+                id INT,
+                c INT,
+                g INT GENERATED ALWAYS AS (c * 2) STORED
+            ) PARTITION BY RANGE (id);
+            CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (0) TO (10);
+			`,
+		},
+		newSchemaDDL: []string{
+			`
+            CREATE TABLE t (
+                id INT,
+                c INT,
+                g INT
+            ) PARTITION BY RANGE (id);
+            CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (0) TO (10);
+			`,
+		},
+	},
 }
 
 func TestColumnTestCases(t *testing.T) {
