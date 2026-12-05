@@ -115,6 +115,38 @@ SELECT
         END, ''
     )::TEXT AS generation_expression,
     (a.attgenerated = 's') AS is_generated,
+    -- The other columns of the table that a generated column's expression
+    -- references. Depending on the Postgres version, the dependency is
+    -- recorded either on the column's default (pg_attrdef) or on the column
+    -- itself. NULL for columns that aren't generated.
+    (
+        SELECT
+            ARRAY_AGG(
+                DISTINCT ref_attr.attname::TEXT
+            )
+        FROM pg_catalog.pg_depend AS depend
+        INNER JOIN pg_catalog.pg_attribute AS ref_attr
+            ON
+                depend.refobjid = ref_attr.attrelid
+                AND depend.refobjsubid = ref_attr.attnum
+        WHERE
+            a.attgenerated = 's'
+            AND depend.refclassid = 'pg_class'::REGCLASS
+            AND depend.refobjid = a.attrelid
+            AND depend.refobjsubid > 0
+            AND depend.refobjsubid != a.attnum
+            AND (
+                (
+                    depend.classid = 'pg_attrdef'::REGCLASS
+                    AND depend.objid = d.oid
+                )
+                OR (
+                    depend.classid = 'pg_class'::REGCLASS
+                    AND depend.objid = a.attrelid
+                    AND depend.objsubid = a.attnum
+                )
+            )
+    )::TEXT [] AS generation_depends_on_columns,
     pg_catalog.format_type(a.atttypid, a.atttypmod) AS column_type
 FROM pg_catalog.pg_attribute AS a
 LEFT JOIN
