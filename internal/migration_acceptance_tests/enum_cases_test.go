@@ -200,6 +200,68 @@ var enumAcceptanceTestCases = []acceptanceTestCase{
 			`,
 		},
 	},
+	{
+		// Exercises the CREATE TYPE ... AS ENUM path with labels containing
+		// backslashes, under the default standard_conforming_strings=on.
+		name: "create enum with backslash labels",
+		oldSchemaDDL: []string{
+			`
+            CREATE TABLE foo();
+			`,
+		},
+		newSchemaDDL: []string{
+			`
+            CREATE TYPE backslash_enum AS ENUM (E'c:\\dir', E'trailing\\', 'plain');
+            CREATE TABLE foo(
+                val backslash_enum DEFAULT 'plain'
+            );
+			`,
+		},
+	},
+	{
+		// Regression test for SAT-38849: with standard_conforming_strings=off, a
+		// backslash is an escape character inside '...' literals, so doubling only
+		// single quotes lets a label like \'); DROP TABLE foo; -- break out of the
+		// literal. The plan is applied in a session with the setting off, and the
+		// label must be stored inertly.
+		name:                  "enum label with backslash-quote injection payload under standard_conforming_strings=off",
+		planApplySessionSetup: []string{"SET standard_conforming_strings = off"},
+		oldSchemaDDL: []string{
+			`
+            CREATE TABLE foo();
+			`,
+		},
+		newSchemaDDL: []string{
+			`
+            CREATE TYPE evil AS ENUM (E'\\''); DROP TABLE foo; --');
+            CREATE TABLE foo(
+                val evil
+            );
+			`,
+		},
+	},
+	{
+		// Same as above, but through the ALTER TYPE ... ADD VALUE ... BEFORE path,
+		// which escapes both the new label and the label it is inserted before.
+		name:                  "add value with backslash-quote labels under standard_conforming_strings=off",
+		planApplySessionSetup: []string{"SET standard_conforming_strings = off"},
+		oldSchemaDDL: []string{
+			`
+            CREATE TYPE evil AS ENUM ('a', E'c:\\dir');
+            CREATE TABLE foo(
+                val evil
+            );
+			`,
+		},
+		newSchemaDDL: []string{
+			`
+            CREATE TYPE evil AS ENUM ('a', E'\\''); DROP TABLE foo; --', E'c:\\dir', E'tail\\');
+            CREATE TABLE foo(
+                val evil
+            );
+			`,
+		},
+	},
 }
 
 func TestEnumTestCases(t *testing.T) {
