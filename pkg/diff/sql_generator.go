@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -243,12 +244,14 @@ func buildSchemaDiff(old, new schema.Schema) (schemaDiff, bool, error) {
 	addedTablesByName := buildSchemaObjByNameMap(tableDiffs.adds)
 	deletedTablesByName := buildSchemaObjByNameMap(tableDiffs.deletes)
 	tableDiffsByName := buildDiffByNameMap[schema.Table, tableDiff](tableDiffs.alters)
+	recreatedColumnsByTableName := buildRecreatedColumnsByTableName(tableDiffs.alters)
 	indexesDiff, err := diffLists(old.Indexes, new.Indexes, func(oldIndex, newIndex schema.Index, _, _ int) (indexDiff, bool, error) {
 		return buildIndexDiff(indexDiffConfig{
-			newSchemaTablesByName:  newSchemaTablesByName,
-			addedTablesByName:      addedTablesByName,
-			oldSchemaIndexesByName: buildSchemaObjByNameMap(old.Indexes),
-			newSchemaIndexesByName: buildSchemaObjByNameMap(new.Indexes),
+			newSchemaTablesByName:       newSchemaTablesByName,
+			addedTablesByName:           addedTablesByName,
+			oldSchemaIndexesByName:      buildSchemaObjByNameMap(old.Indexes),
+			newSchemaIndexesByName:      buildSchemaObjByNameMap(new.Indexes),
+			recreatedColumnsByTableName: recreatedColumnsByTableName,
 		}, oldIndex, newIndex)
 	})
 	if err != nil {
@@ -384,6 +387,7 @@ func buildTableDiff(oldTable, newTable schema.Table, _, _ int) (diff tableDiff, 
 		return tableDiff{}, true, nil
 	}
 
+	columnsWithTypeChange := buildColumnsWithTypeChange(oldTable.Columns, newTable.Columns)
 	columnsDiff, err := diffLists(
 		oldTable.Columns,
 		newTable.Columns,
@@ -392,12 +396,13 @@ func buildTableDiff(oldTable, newTable schema.Table, _, _ int) (diff tableDiff, 
 				oldAndNew:   oldAndNew[schema.Column]{old: old, new: new},
 				oldOrdering: oldIndex,
 				newOrdering: newIndex,
-			}, false, nil
+			}, generatedColumnBlocksTypeChange(old, new, columnsWithTypeChange), nil
 		},
 	)
 	if err != nil {
 		return tableDiff{}, false, fmt.Errorf("diffing columns: %w", err)
 	}
+	recreatedColumns := buildRecreatedColumns(columnsDiff)
 
 	checkConsDiff, err := diffLists(
 		oldTable.CheckConstraints,
@@ -405,7 +410,9 @@ func buildTableDiff(oldTable, newTable schema.Table, _, _ int) (diff tableDiff, 
 		func(old, new schema.CheckConstraint, _, _ int) (checkConstraintDiff, bool, error) {
 			recreateConstraint := (old.Expression != new.Expression) ||
 				(old.IsValid && !new.IsValid) ||
-				(old.IsInheritable != new.IsInheritable)
+				(old.IsInheritable != new.IsInheritable) ||
+				// Dropping a column drops the check constraints on it, so they must be added back.
+				slices.ContainsFunc(old.KeyColumns, func(c string) bool { return recreatedColumns[c] })
 			return checkConstraintDiff{oldAndNew[schema.CheckConstraint]{old: old, new: new}},
 				recreateConstraint,
 				nil
@@ -454,6 +461,62 @@ func buildTableDiff(oldTable, newTable schema.Table, _, _ int) (diff tableDiff, 
 	}, false, nil
 }
 
+// columnTypeChanged returns true if the type (or collation) of the column changes, i.e., the column needs a
+// "SET DATA TYPE" statement.
+func columnTypeChanged(old, new schema.Column) bool {
+	return !strings.EqualFold(old.Type, new.Type) ||
+		!strings.EqualFold(old.Collation.GetFQEscapedName(), new.Collation.GetFQEscapedName())
+}
+
+// buildColumnsWithTypeChange returns the names of the columns that exist in both lists and whose type (or collation)
+// changes.
+func buildColumnsWithTypeChange(oldColumns, newColumns []schema.Column) map[string]bool {
+	oldColumnsByName := buildSchemaObjByNameMap(oldColumns)
+	columnsWithTypeChange := make(map[string]bool)
+	for _, newColumn := range newColumns {
+		if oldColumn, ok := oldColumnsByName[newColumn.Name]; ok && columnTypeChanged(oldColumn, newColumn) {
+			columnsWithTypeChange[newColumn.Name] = true
+		}
+	}
+	return columnsWithTypeChange
+}
+
+// generatedColumnBlocksTypeChange returns true if the column is a generated column that depends on a column whose
+// type changes. Postgres won't change the type of a column used by a generated column ("cannot alter type of a column
+// used by a generated column"), so the generated column must be dropped before the type change and added back after,
+// which makes Postgres recompute its values.
+func generatedColumnBlocksTypeChange(old, new schema.Column, columnsWithTypeChange map[string]bool) bool {
+	if !old.IsGenerated || !new.IsGenerated {
+		return false
+	}
+	return slices.ContainsFunc(old.GenerationDependsOnColumns, func(c string) bool {
+		return columnsWithTypeChange[c]
+	})
+}
+
+// buildRecreatedColumns returns the names of the columns that are dropped and added back.
+func buildRecreatedColumns(columnsDiff listDiff[schema.Column, columnDiff]) map[string]bool {
+	deletedColumnsByName := buildSchemaObjByNameMap(columnsDiff.deletes)
+	recreatedColumns := make(map[string]bool)
+	for _, c := range columnsDiff.adds {
+		if _, ok := deletedColumnsByName[c.Name]; ok {
+			recreatedColumns[c.Name] = true
+		}
+	}
+	return recreatedColumns
+}
+
+// buildRecreatedColumnsByTableName returns the names of the recreated columns of each altered table.
+func buildRecreatedColumnsByTableName(tableDiffs []tableDiff) map[string]map[string]bool {
+	recreatedColumnsByTableName := make(map[string]map[string]bool)
+	for _, td := range tableDiffs {
+		if recreatedColumns := buildRecreatedColumns(td.columnsDiff); len(recreatedColumns) > 0 {
+			recreatedColumnsByTableName[td.new.GetName()] = recreatedColumns
+		}
+	}
+	return recreatedColumnsByTableName
+}
+
 type indexDiffConfig struct {
 	newSchemaTablesByName map[string]schema.Table
 	addedTablesByName     map[string]schema.Table
@@ -464,6 +527,9 @@ type indexDiffConfig struct {
 
 	// seenIndexByName is used to prevent infinite recursion when diffing indexes
 	seenIndexesByName map[string]bool
+
+	// recreatedColumnsByTableName holds the columns of each altered table that are dropped and added back.
+	recreatedColumnsByTableName map[string]map[string]bool
 }
 
 // buildIndexDiff builds the index diff
@@ -481,6 +547,13 @@ func buildIndexDiff(deps indexDiffConfig, old, new schema.Index) (diff indexDiff
 	if _, isOnNewTable := deps.addedTablesByName[new.OwningRelName.GetName()]; isOnNewTable {
 		// If the table is new, then it must be re-created (this occurs if the base table has been
 		// re-created). In other words, an index must be re-created if the owning table is re-created
+		return indexDiff{}, true, nil
+	}
+
+	if recreatedColumns := deps.recreatedColumnsByTableName[new.OwningRelName.GetName()]; slices.ContainsFunc(old.Columns, func(c string) bool {
+		return recreatedColumns[c]
+	}) {
+		// Dropping a column drops the indexes on it, so they must be re-created.
 		return indexDiff{}, true, nil
 	}
 
@@ -617,7 +690,8 @@ func (s schemaSQLGenerator) Alter(diff schemaDiff) ([]Statement, error) {
 		addedMaterializedViewsByName:       addedMaterializedViewsByName,
 		materializedViewsInNewSchemaByName: materializedViewsInNewSchemaByName,
 
-		indexesInNewSchemaByName: buildSchemaObjByNameMap(diff.new.Indexes),
+		indexesInNewSchemaByName:    buildSchemaObjByNameMap(diff.new.Indexes),
+		recreatedColumnsByTableName: buildRecreatedColumnsByTableName(diff.tableDiffs.alters),
 
 		renameSQLVertexGenerator:          renameConflictingIndexesGenerator,
 		attachPartitionSQLVertexGenerator: attachPartitionGenerator,
@@ -991,7 +1065,7 @@ func (t *tableSQLVertexGenerator) alterBaseTable(diff tableDiff) ([]Statement, e
 
 	var partialGraph partialSQLGraph
 
-	columnGenerator := newColumnSQLVertexGenerator(diff.new.SchemaQualifiedName)
+	columnGenerator := newColumnSQLVertexGenerator(diff.new.SchemaQualifiedName, buildColumnsWithTypeChange(diff.old.Columns, diff.new.Columns))
 	columnsPartialGraph, err := generatePartialGraph(columnGenerator, diff.columnsDiff)
 	if err != nil {
 		return nil, fmt.Errorf("resolving index diff: %w", err)
@@ -1248,10 +1322,30 @@ func (t *tableSQLVertexGenerator) GetDeleteDependencies(table schema.Table) ([]d
 
 type columnSQLVertexGenerator struct {
 	tableName schema.SchemaQualifiedName
+	// columnsWithTypeChange holds the names of the columns whose type (or collation) changes. Generated columns that
+	// depend on these columns are dropped before the type changes and added back after.
+	columnsWithTypeChange map[string]bool
 }
 
-func newColumnSQLVertexGenerator(tableName schema.SchemaQualifiedName) sqlVertexGenerator[schema.Column, columnDiff] {
-	return legacyToNewSqlVertexGenerator[schema.Column, columnDiff](&columnSQLVertexGenerator{tableName: tableName})
+func newColumnSQLVertexGenerator(tableName schema.SchemaQualifiedName, columnsWithTypeChange map[string]bool) sqlVertexGenerator[schema.Column, columnDiff] {
+	return legacyToNewSqlVertexGenerator[schema.Column, columnDiff](&columnSQLVertexGenerator{
+		tableName:             tableName,
+		columnsWithTypeChange: columnsWithTypeChange,
+	})
+}
+
+// generationDependenciesWithTypeChange returns the columns that the generated column depends on whose type changes.
+func (csg *columnSQLVertexGenerator) generationDependenciesWithTypeChange(column schema.Column) []string {
+	if !column.IsGenerated {
+		return nil
+	}
+	var deps []string
+	for _, c := range column.GenerationDependsOnColumns {
+		if csg.columnsWithTypeChange[c] {
+			deps = append(deps, c)
+		}
+	}
+	return deps
 }
 
 func (csg *columnSQLVertexGenerator) Add(column schema.Column) ([]Statement, error) {
@@ -1284,6 +1378,11 @@ func newColumnRequiresFullTableRewrite(column schema.Column) bool {
 }
 
 func (csg *columnSQLVertexGenerator) Delete(column schema.Column) ([]Statement, error) {
+	hazardMessage := "Deletes all values in the column"
+	if len(csg.generationDependenciesWithTypeChange(column)) > 0 {
+		hazardMessage = "Drops the generated column, so the type of the columns it depends on can change. The column is " +
+			"added back afterwards, and Postgres recomputes its values. Until then, queries that use the column will fail."
+	}
 	return []Statement{{
 		DDL:         fmt.Sprintf("%s DROP COLUMN %s", alterTablePrefix(csg.tableName), schema.EscapeIdentifier(column.Name)),
 		Timeout:     statementTimeoutDefault,
@@ -1291,7 +1390,7 @@ func (csg *columnSQLVertexGenerator) Delete(column schema.Column) ([]Statement, 
 		Hazards: []MigrationHazard{
 			{
 				Type:    MigrationHazardTypeDeletesData,
-				Message: "Deletes all values in the column",
+				Message: hazardMessage,
 			},
 		},
 	}}, nil
@@ -1348,8 +1447,7 @@ func (csg *columnSQLVertexGenerator) Alter(diff columnDiff) ([]Statement, error)
 		})
 	}
 
-	if !strings.EqualFold(oldColumn.Type, newColumn.Type) ||
-		!strings.EqualFold(oldColumn.Collation.GetFQEscapedName(), newColumn.Collation.GetFQEscapedName()) {
+	if columnTypeChanged(oldColumn, newColumn) {
 		stmts = append(stmts,
 			[]Statement{
 				csg.generateTypeTransformationStatement(
@@ -1525,13 +1623,25 @@ func buildColumnVertexId(columnName string, diffType diffType) sqlVertexId {
 }
 
 func (csg *columnSQLVertexGenerator) GetAddAlterDependencies(col, _ schema.Column) ([]dependency, error) {
-	return []dependency{
+	deps := []dependency{
 		mustRun(csg.GetSQLVertexId(col, diffTypeDelete)).before(csg.GetSQLVertexId(col, diffTypeAddAlter)),
-	}, nil
+	}
+	// A generated column that was dropped so the type of the columns it depends on could change is added back after
+	// the type change.
+	for _, c := range csg.generationDependenciesWithTypeChange(col) {
+		deps = append(deps, mustRun(csg.GetSQLVertexId(col, diffTypeAddAlter)).after(buildColumnVertexId(c, diffTypeAddAlter)))
+	}
+	return deps, nil
 }
 
-func (csg *columnSQLVertexGenerator) GetDeleteDependencies(_ schema.Column) ([]dependency, error) {
-	return nil, nil
+func (csg *columnSQLVertexGenerator) GetDeleteDependencies(col schema.Column) ([]dependency, error) {
+	var deps []dependency
+	// Postgres won't change the type of a column used by a generated column, so the generated column must be dropped
+	// first.
+	for _, c := range csg.generationDependenciesWithTypeChange(col) {
+		deps = append(deps, mustRun(csg.GetSQLVertexId(col, diffTypeDelete)).before(buildColumnVertexId(c, diffTypeAddAlter)))
+	}
+	return deps, nil
 }
 
 type renameConflictingIndexSQLVertexGenerator struct {
@@ -1656,6 +1766,9 @@ type indexSQLVertexGenerator struct {
 	// indexesInNewSchemaByName is a map of index name to the index
 	// This is used to identify the parent index is a primary key
 	indexesInNewSchemaByName map[string]schema.Index
+
+	// recreatedColumnsByTableName holds the columns of each altered table that are dropped and added back.
+	recreatedColumnsByTableName map[string]map[string]bool
 
 	// renameSQLVertexGenerator is used to find renames
 	renameSQLVertexGenerator *renameConflictingIndexSQLVertexGenerator
@@ -2056,10 +2169,11 @@ func (isg *indexSQLVertexGenerator) addDepsOnRelationAddAlterIfNecessary(index s
 	}
 
 	parentTableColumnsByName := buildSchemaObjByNameMap(parentTable.Columns)
+	recreatedColumns := isg.recreatedColumnsByTableName[index.OwningRelName.GetName()]
 	for _, idxColumn := range index.Columns {
 		// We need to force the index drop to come before the statements to drop columns. Otherwise, the columns
 		// drops will force the index to drop non-concurrently
-		if _, columnStillPresent := parentTableColumnsByName[idxColumn]; !columnStillPresent {
+		if _, columnStillPresent := parentTableColumnsByName[idxColumn]; !columnStillPresent || recreatedColumns[idxColumn] {
 			return addAlterColumnDeps
 		}
 	}
