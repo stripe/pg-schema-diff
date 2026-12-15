@@ -1084,9 +1084,21 @@ func (t *tableSQLVertexGenerator) alterPartition(diff tableDiff) ([]Statement, e
 	}
 
 	var stmts []Statement
-	// ColumnsDiff should only have nullability changes. Partitioned tables
-	// aren't concerned about old/new columns added
+	// Partitions do not go through columnSQLVertexGenerator, so every difference between the old and new partition
+	// column has to be resolved (or rejected) here. A difference that is neither resolved nor rejected is silently
+	// dropped from the plan, and plan validation re-diffs the migrated schema with this same function, so it cannot
+	// notice either: the migration would be reported as successful while the partition keeps its old column state.
+	//
+	// Partitioned tables aren't concerned about old/new columns added
 	for _, colDiff := range diff.columnsDiff.alters {
+		parentColDiff, hasParentColDiff := alteredParentColumnsByName[colDiff.new.Name]
+
+		if err := validatePartitionColumnDiff(colDiff, parentColDiff, hasParentColDiff); err != nil {
+			return nil, err
+		}
+
+		stmts = append(stmts, alterPartitionColumnDefault(diff.new.SchemaQualifiedName, colDiff, parentColDiff, hasParentColDiff)...)
+
 		if colDiff.old.IsNullable == colDiff.new.IsNullable {
 			continue
 		}
@@ -1124,6 +1136,77 @@ func (t *tableSQLVertexGenerator) alterPartition(diff tableDiff) ([]Statement, e
 	}
 
 	return stmts, nil
+}
+
+// alterPartitionColumnDefault returns the statement, if any, required for the partition's column to end up with its
+// new default.
+//
+// A partition can have a default that is local to it. Altering the default of a column on a partitioned table recurses
+// to the partitions, overwriting any local defaults, and a partition's alter always runs after its parent's. So the
+// default a partition column has by the time its own statements run is the parent's new default if the parent's default
+// is being altered, and its old default otherwise.
+func alterPartitionColumnDefault(
+	partition schema.SchemaQualifiedName,
+	colDiff columnDiff,
+	parentColDiff columnDiff,
+	hasParentColDiff bool,
+) []Statement {
+	currentDefault := colDiff.old.Default
+	if hasParentColDiff && parentColDiff.old.Default != parentColDiff.new.Default {
+		currentDefault = parentColDiff.new.Default
+	}
+	if currentDefault == colDiff.new.Default {
+		return nil
+	}
+
+	alterColumnPrefix := fmt.Sprintf("%s ALTER COLUMN %s", alterTablePrefix(partition), schema.EscapeIdentifier(colDiff.new.Name))
+	ddl := fmt.Sprintf("%s DROP DEFAULT", alterColumnPrefix)
+	if len(colDiff.new.Default) > 0 {
+		ddl = fmt.Sprintf("%s SET DEFAULT %s", alterColumnPrefix, colDiff.new.Default)
+	}
+	return []Statement{{
+		DDL:         ddl,
+		Timeout:     statementTimeoutDefault,
+		LockTimeout: lockTimeoutDefault,
+	}}
+}
+
+// validatePartitionColumnDiff returns an error if the partition column differs in a way alterPartition does not know
+// how to resolve, so that the difference is reported instead of silently dropped from the plan.
+//
+// alterPartition resolves changes to nullability and the default. The other properties of a partition column, e.g.,
+// its type, are inherited from the parent table and cannot be changed independently of it, so they are only expected to
+// differ when the parent column changes in the same way, in which case the parent's statements resolve them.
+func validatePartitionColumnDiff(colDiff columnDiff, parentColDiff columnDiff, hasParentColDiff bool) error {
+	unresolvedDiff := inheritedColumnPropertiesDiff(colDiff.old, colDiff.new)
+	if unresolvedDiff == "" {
+		return nil
+	}
+	if hasParentColDiff && inheritedColumnPropertiesDiff(parentColDiff.old, parentColDiff.new) != "" {
+		return nil
+	}
+	return fmt.Errorf("altering column %s of partition to resolve the following diff %s: %w", colDiff.new.Name, unresolvedDiff, ErrNotImplemented)
+}
+
+// inheritedColumnPropertiesDiff returns a diff of the properties of a column that a partition inherits from its parent
+// table. It is empty if the properties are the same.
+func inheritedColumnPropertiesDiff(old, new schema.Column) string {
+	oldCopy := old
+	// Resolved by alterPartition
+	oldCopy.IsNullable = new.IsNullable
+	oldCopy.Default = new.Default
+	// Metadata about how the column is stored. It does not describe a property of the column that can be altered, and
+	// it differs between otherwise identical columns, e.g., depending on when and how the column was added.
+	oldCopy.Size = new.Size
+	oldCopy.HasMissingValOptimization = new.HasMissingValOptimization
+	// Compared case-insensitively, like columnSQLVertexGenerator.Alter does
+	if strings.EqualFold(old.Type, new.Type) {
+		oldCopy.Type = new.Type
+	}
+	if strings.EqualFold(old.Collation.GetFQEscapedName(), new.Collation.GetFQEscapedName()) {
+		oldCopy.Collation = new.Collation
+	}
+	return cmp.Diff(oldCopy, new)
 }
 
 func alterReplicaIdentityStatement(table schema.SchemaQualifiedName, identity schema.ReplicaIdentity) (Statement, error) {

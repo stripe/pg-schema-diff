@@ -1292,6 +1292,181 @@ var partitionedTableAcceptanceTestCases = []acceptanceTestCase{
 			diff.MigrationHazardTypeDeletesData,
 		},
 	},
+	{
+		// A partition can have a default that is local to it. Changing that default must produce a statement; before
+		// this was fixed the change was silently dropped from the plan, and plan validation (which diffs the migrated
+		// schema against the target using the same code) reported success.
+		name: "Altering a partition-local column default",
+		oldSchemaDDL: []string{
+			`
+            CREATE TABLE foobar(
+                id INT,
+                foo VARCHAR(255),
+                is_admin BOOLEAN
+            ) PARTITION BY LIST (foo);
+            CREATE TABLE foobar_1 PARTITION OF foobar(
+                is_admin DEFAULT true
+            ) FOR VALUES IN ('foo_1');
+            CREATE TABLE foobar_2 PARTITION OF foobar FOR VALUES IN ('foo_2');
+			`,
+		},
+		newSchemaDDL: []string{
+			`
+            CREATE TABLE foobar(
+                id INT,
+                foo VARCHAR(255),
+                is_admin BOOLEAN
+            ) PARTITION BY LIST (foo);
+            CREATE TABLE foobar_1 PARTITION OF foobar(
+                is_admin DEFAULT false
+            ) FOR VALUES IN ('foo_1');
+            CREATE TABLE foobar_2 PARTITION OF foobar FOR VALUES IN ('foo_2');
+			`,
+		},
+		expectedPlanDDL: []string{
+			`ALTER TABLE "public"."foobar_1" ALTER COLUMN "is_admin" SET DEFAULT false`,
+		},
+	},
+	{
+		name: "Adding a partition-local column default",
+		oldSchemaDDL: []string{
+			`
+            CREATE TABLE foobar(
+                id INT,
+                foo VARCHAR(255),
+                is_admin BOOLEAN
+            ) PARTITION BY LIST (foo);
+            CREATE TABLE foobar_1 PARTITION OF foobar FOR VALUES IN ('foo_1');
+			`,
+		},
+		newSchemaDDL: []string{
+			`
+            CREATE TABLE foobar(
+                id INT,
+                foo VARCHAR(255),
+                is_admin BOOLEAN
+            ) PARTITION BY LIST (foo);
+            CREATE TABLE foobar_1 PARTITION OF foobar(
+                is_admin DEFAULT false
+            ) FOR VALUES IN ('foo_1');
+			`,
+		},
+		expectedPlanDDL: []string{
+			`ALTER TABLE "public"."foobar_1" ALTER COLUMN "is_admin" SET DEFAULT false`,
+		},
+	},
+	{
+		name: "Dropping a partition-local column default",
+		oldSchemaDDL: []string{
+			`
+            CREATE TABLE foobar(
+                id INT,
+                foo VARCHAR(255),
+                is_admin BOOLEAN
+            ) PARTITION BY LIST (foo);
+            CREATE TABLE foobar_1 PARTITION OF foobar(
+                is_admin DEFAULT true
+            ) FOR VALUES IN ('foo_1');
+			`,
+		},
+		newSchemaDDL: []string{
+			`
+            CREATE TABLE foobar(
+                id INT,
+                foo VARCHAR(255),
+                is_admin BOOLEAN
+            ) PARTITION BY LIST (foo);
+            CREATE TABLE foobar_1 PARTITION OF foobar FOR VALUES IN ('foo_1');
+			`,
+		},
+		expectedPlanDDL: []string{
+			`ALTER TABLE "public"."foobar_1" ALTER COLUMN "is_admin" DROP DEFAULT`,
+		},
+	},
+	{
+		// Regression test for the original report: a migration replaces a guard (a trigger that forces a security
+		// sensitive column to a safe value) with a safe local default. If the default change is dropped from the
+		// plan, the guard is removed but the unsafe default stays, and rows are created with the unsafe value.
+		// The acceptance harness compares the migrated database against the target schema, so it fails if the default
+		// is not actually installed. (The relative order of the DROP TRIGGER and SET DEFAULT statements is not asserted:
+		// it comes from the statement graph, not from this change.)
+		name: "Replacing a partition trigger with a partition-local default",
+		oldSchemaDDL: []string{
+			`
+            CREATE TABLE foobar(
+                id INT,
+                foo VARCHAR(255),
+                is_admin BOOLEAN
+            ) PARTITION BY LIST (foo);
+            CREATE TABLE foobar_1 PARTITION OF foobar(
+                is_admin DEFAULT true
+            ) FOR VALUES IN ('foo_1');
+
+            CREATE FUNCTION force_non_admin() RETURNS TRIGGER AS $$
+                BEGIN
+                    NEW.is_admin = false;
+                    RETURN NEW;
+                END;
+            $$ LANGUAGE plpgsql;
+            CREATE TRIGGER force_non_admin_before_insert
+                BEFORE INSERT ON foobar_1
+                FOR EACH ROW EXECUTE FUNCTION force_non_admin();
+			`,
+		},
+		newSchemaDDL: []string{
+			`
+            CREATE TABLE foobar(
+                id INT,
+                foo VARCHAR(255),
+                is_admin BOOLEAN
+            ) PARTITION BY LIST (foo);
+            CREATE TABLE foobar_1 PARTITION OF foobar(
+                is_admin DEFAULT false
+            ) FOR VALUES IN ('foo_1');
+
+            CREATE FUNCTION force_non_admin() RETURNS TRIGGER AS $$
+                BEGIN
+                    NEW.is_admin = false;
+                    RETURN NEW;
+                END;
+            $$ LANGUAGE plpgsql;
+			`,
+		},
+	},
+	{
+		// Altering the default of a column on a partitioned table recurses to its partitions, overwriting any default
+		// that is local to a partition. The partition's local default is unchanged between the schemas, so it must be
+		// re-applied after the parent's default is altered.
+		name: "Altering the parent column default while a partition keeps its own local default",
+		oldSchemaDDL: []string{
+			`
+            CREATE TABLE foobar(
+                id INT,
+                foo VARCHAR(255),
+                label TEXT DEFAULT 'parent-old'
+            ) PARTITION BY LIST (foo);
+            CREATE TABLE foobar_1 PARTITION OF foobar(
+                label DEFAULT 'local'
+            ) FOR VALUES IN ('foo_1');
+			`,
+		},
+		newSchemaDDL: []string{
+			`
+            CREATE TABLE foobar(
+                id INT,
+                foo VARCHAR(255),
+                label TEXT DEFAULT 'parent-new'
+            ) PARTITION BY LIST (foo);
+            CREATE TABLE foobar_1 PARTITION OF foobar(
+                label DEFAULT 'local'
+            ) FOR VALUES IN ('foo_1');
+			`,
+		},
+		expectedPlanDDL: []string{
+			`ALTER TABLE "public"."foobar" ALTER COLUMN "label" SET DEFAULT 'parent-new'::text`,
+			`ALTER TABLE "public"."foobar_1" ALTER COLUMN "label" SET DEFAULT 'local'::text`,
+		},
+	},
 }
 
 func TestPartitionedTableTestCases(t *testing.T) {
