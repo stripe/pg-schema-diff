@@ -81,6 +81,48 @@ func TestGetSchema_IsIndependentOfSearchPath(t *testing.T) {
 	assert.Contains(t, indexDef, "public.gen_id()")
 }
 
+// The queries that fetch the schema call built-ins without a schema. Under the default search_path, a function in
+// public with a closer argument match is called instead of the built-in, with the caller's privileges.
+func TestGetSchema_IntrospectionIgnoresUserFunctions(t *testing.T) {
+	engine, err := pgengine.StartEngine()
+	require.NoError(t, err)
+	defer engine.Close()
+
+	db, err := engine.CreateDatabase()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.DropDB()) }()
+
+	sqlDB, err := sql.Open("pgx", db.GetDSN())
+	require.NoError(t, err)
+	defer sqlDB.Close()
+
+	const raiseDecoyCalled = `LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'decoy called'; END $$`
+	for _, stmt := range []string{
+		`CREATE TABLE public.foobar(id int PRIMARY KEY)`,
+		`CREATE VIEW public.foobar_view AS SELECT id FROM public.foobar`,
+		`CREATE SEQUENCE public.foobar_seq`,
+		`CREATE FUNCTION public.format_type(oid, text) RETURNS text ` + raiseDecoyCalled,
+		`CREATE FUNCTION public.jsonb_build_object(text, name, text, name, text, text[]) RETURNS jsonb ` + raiseDecoyCalled,
+		`CREATE FUNCTION public.unnest(int2vector) RETURNS SETOF int2 ` + raiseDecoyCalled,
+	} {
+		_, err := sqlDB.Exec(stmt)
+		require.NoError(t, err, stmt)
+	}
+
+	// Sanity check: the decoys are called by queries that run with the default search_path.
+	ctx := context.Background()
+	unpinnedQueries := queries.New(sqlDB)
+	_, err = unpinnedQueries.GetSequences(ctx)
+	require.ErrorContains(t, err, "decoy called")
+	_, err = unpinnedQueries.GetViews(ctx)
+	require.ErrorContains(t, err, "decoy called")
+	_, err = unpinnedQueries.GetIndexes(ctx)
+	require.ErrorContains(t, err, "decoy called")
+
+	_, err = GetSchema(ctx, sqlDB)
+	require.NoError(t, err)
+}
+
 func TestGetSchema_RestoresSearchPath(t *testing.T) {
 	engine, err := pgengine.StartEngine()
 	require.NoError(t, err)

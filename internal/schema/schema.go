@@ -579,8 +579,8 @@ type getSchemaOptions struct {
 // GetSchema fetches the database schema. It is a non-atomic operation.
 //
 // The search_path of the connections is pinned while fetching, so every object outside pg_catalog is schema-qualified
-// regardless of the caller's search_path. It is restored afterwards. A db that is not a *sql.DB is treated as a single
-// connection.
+// regardless of the caller's search_path. It is restored afterwards. A db that is not a *sql.DB must be a single
+// connection, e.g., a *sql.Conn or *sql.Tx, not a wrapper around a pool.
 func GetSchema(ctx context.Context, db queries.DBTX, opts ...GetSchemaOpt) (Schema, error) {
 	// To allow backwards compatibility with connections, we will not use concurrency if passed in a db that is not a
 	// *sql.DB. This is because not all implementations are thread safe, e.g., pgx.Connection.
