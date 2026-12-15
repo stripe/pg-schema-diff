@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -576,6 +577,11 @@ type getSchemaOptions struct {
 }
 
 // GetSchema fetches the database schema. It is a non-atomic operation.
+//
+// The schema is fetched with the search_path of the connections pinned to a fixed value, so that the result does not
+// depend on the search_path of the connections that were passed in: every object outside pg_catalog is schema-qualified.
+// The search_path of the connections is restored when the schema has been fetched. If db is not a *sql.DB, it is
+// treated as a single connection, e.g., a *sql.Conn or a *sql.Tx.
 func GetSchema(ctx context.Context, db queries.DBTX, opts ...GetSchemaOpt) (Schema, error) {
 	// To allow backwards compatibility with connections, we will not use concurrency if passed in a db that is not a
 	// *sql.DB. This is because not all implementations are thread safe, e.g., pgx.Connection.
@@ -585,7 +591,7 @@ func GetSchema(ctx context.Context, db queries.DBTX, opts ...GetSchemaOpt) (Sche
 	goroutineRunnerFactory := concurrent.NewSynchronousGoroutineRunner
 	if _, ok := db.(*sql.DB); ok {
 		goroutineRunnerFactory = func() concurrent.GoroutineRunner {
-			return concurrent.NewGoroutineLimiter(50)
+			return concurrent.NewGoroutineLimiter(maxPinnedConns)
 		}
 	}
 
@@ -599,11 +605,16 @@ func GetSchema(ctx context.Context, db queries.DBTX, opts ...GetSchemaOpt) (Sche
 		return Schema{}, fmt.Errorf("building name filter: %w", err)
 	}
 
-	return (&schemaFetcher{
-		q:                      queries.New(db),
+	pool := newPinnedPool(db)
+	schema, err := (&schemaFetcher{
+		pool:                   pool,
 		goroutineRunnerFactory: goroutineRunnerFactory,
 		nameFilter:             nameFilter,
 	}).getSchema(ctx)
+	if closeErr := pool.close(ctx); closeErr != nil {
+		return Schema{}, errors.Join(err, fmt.Errorf("closing connections with pinned search_path: %w", closeErr))
+	}
+	return schema, err
 }
 
 func buildNameFilter(options getSchemaOptions) (nameFilter, error) {
@@ -660,7 +671,8 @@ func buildExcludeSchemasFilter(schemas []string) nameFilter {
 
 type (
 	schemaFetcher struct {
-		q *queries.Queries
+		// pool hands out the connections the queries run on, which have a pinned search_path.
+		pool *pinnedPool
 		// goroutineRunnerFactory is a factory function that returns a GoroutineRunner. We need to be able to construct
 		// multiple GoroutineRunners to avoid deadlock created by circular dependencies of submitted go routines.
 		goroutineRunnerFactory func() concurrent.GoroutineRunner
@@ -842,7 +854,7 @@ func (s *schemaFetcher) getSchema(ctx context.Context) (Schema, error) {
 }
 
 func (s *schemaFetcher) fetchNamedSchemas(ctx context.Context) ([]NamedSchema, error) {
-	schemaNames, err := s.q.GetSchemas(ctx)
+	schemaNames, err := query0(ctx, s.pool, (*queries.Queries).GetSchemas)
 	if err != nil {
 		return nil, fmt.Errorf("GetSchemas(): %w", err)
 	}
@@ -869,7 +881,7 @@ func (s *schemaFetcher) fetchNamedSchemas(ctx context.Context) ([]NamedSchema, e
 }
 
 func (s *schemaFetcher) fetchExtensions(ctx context.Context) ([]Extension, error) {
-	rawExtensions, err := s.q.GetExtensions(ctx)
+	rawExtensions, err := query0(ctx, s.pool, (*queries.Queries).GetExtensions)
 	if err != nil {
 		return nil, fmt.Errorf("GetExtensions(): %w", err)
 	}
@@ -897,7 +909,7 @@ func (s *schemaFetcher) fetchExtensions(ctx context.Context) ([]Extension, error
 }
 
 func (s *schemaFetcher) fetchEnums(ctx context.Context) ([]Enum, error) {
-	rawEnums, err := s.q.GetEnums(ctx)
+	rawEnums, err := query0(ctx, s.pool, (*queries.Queries).GetEnums)
 	if err != nil {
 		return nil, fmt.Errorf("GetEnums: %w", err)
 	}
@@ -925,7 +937,7 @@ func (s *schemaFetcher) fetchEnums(ctx context.Context) ([]Enum, error) {
 }
 
 func (s *schemaFetcher) fetchTables(ctx context.Context) ([]Table, error) {
-	rawTables, err := s.q.GetTables(ctx)
+	rawTables, err := query0(ctx, s.pool, (*queries.Queries).GetTables)
 	if err != nil {
 		return nil, fmt.Errorf("GetTables(): %w", err)
 	}
@@ -992,7 +1004,7 @@ func (s *schemaFetcher) buildTable(
 	policiesByTable map[string][]Policy,
 	privilegesByTable map[string][]TablePrivilege,
 ) (Table, error) {
-	rawColumns, err := s.q.GetColumnsForTable(ctx, table.Oid)
+	rawColumns, err := query1(ctx, s.pool, (*queries.Queries).GetColumnsForTable, table.Oid)
 	if err != nil {
 		return Table{}, fmt.Errorf("GetColumnsForTable(%s): %w", table.Oid, err)
 	}
@@ -1074,7 +1086,7 @@ type checkConstraintAndTable struct {
 
 // fetchCheckCons fetches the check constraints
 func (s *schemaFetcher) fetchCheckCons(ctx context.Context) ([]checkConstraintAndTable, error) {
-	rawCheckCons, err := s.q.GetCheckConstraints(ctx)
+	rawCheckCons, err := query0(ctx, s.pool, (*queries.Queries).GetCheckConstraints)
 	if err != nil {
 		return nil, fmt.Errorf("GetCheckConstraints: %w", err)
 	}
@@ -1136,7 +1148,7 @@ func (s *schemaFetcher) buildCheckConstraint(ctx context.Context, cc queries.Get
 
 // fetchIndexes fetches the indexes. We fetch all the indexes at once to minimize the number of queries.
 func (s *schemaFetcher) fetchIndexes(ctx context.Context) ([]Index, error) {
-	rawIndexes, err := s.q.GetIndexes(ctx)
+	rawIndexes, err := query0(ctx, s.pool, (*queries.Queries).GetIndexes)
 	if err != nil {
 		return nil, fmt.Errorf("GetIndexes: %w", err)
 	}
@@ -1195,7 +1207,7 @@ func (s *schemaFetcher) buildIndex(rawIndex queries.GetIndexesRow) Index {
 }
 
 func (s *schemaFetcher) fetchForeignKeyCons(ctx context.Context) ([]ForeignKeyConstraint, error) {
-	rawFkCons, err := s.q.GetForeignKeyConstraints(ctx)
+	rawFkCons, err := query0(ctx, s.pool, (*queries.Queries).GetForeignKeyConstraints)
 	if err != nil {
 		return nil, fmt.Errorf("GetForeignKeyConstraints: %w", err)
 	}
@@ -1232,7 +1244,7 @@ func (s *schemaFetcher) fetchForeignKeyCons(ctx context.Context) ([]ForeignKeyCo
 }
 
 func (s *schemaFetcher) fetchSequences(ctx context.Context) ([]Sequence, error) {
-	rawSeqs, err := s.q.GetSequences(ctx)
+	rawSeqs, err := query0(ctx, s.pool, (*queries.Queries).GetSequences)
 	if err != nil {
 		return nil, fmt.Errorf("GetSequences: %w", err)
 	}
@@ -1280,7 +1292,7 @@ func (s *schemaFetcher) fetchSequences(ctx context.Context) ([]Sequence, error) 
 }
 
 func (s *schemaFetcher) fetchFunctions(ctx context.Context) ([]Function, error) {
-	rawFunctions, err := s.q.GetProcs(ctx, 'f')
+	rawFunctions, err := query1(ctx, s.pool, (*queries.Queries).GetProcs, 'f')
 	if err != nil {
 		return nil, fmt.Errorf("GetProcs: %w", err)
 	}
@@ -1329,7 +1341,7 @@ func (s *schemaFetcher) buildFunction(ctx context.Context, rawFunction queries.G
 }
 
 func (s *schemaFetcher) fetchDependsOnFunctions(ctx context.Context, systemCatalog string, oid any) ([]SchemaQualifiedName, error) {
-	dependsOnFunctions, err := s.q.GetDependsOnFunctions(ctx, queries.GetDependsOnFunctionsParams{
+	dependsOnFunctions, err := query1(ctx, s.pool, (*queries.Queries).GetDependsOnFunctions, queries.GetDependsOnFunctionsParams{
 		SystemCatalog: systemCatalog,
 		ObjectID:      oid,
 	})
@@ -1346,7 +1358,7 @@ func (s *schemaFetcher) fetchDependsOnFunctions(ctx context.Context, systemCatal
 }
 
 func (s *schemaFetcher) fetchProcedures(ctx context.Context) ([]Procedure, error) {
-	rawProcedures, err := s.q.GetProcs(ctx, 'p')
+	rawProcedures, err := query1(ctx, s.pool, (*queries.Queries).GetProcs, 'p')
 	if err != nil {
 		return nil, fmt.Errorf("GetProcs: %w", err)
 	}
@@ -1382,7 +1394,7 @@ type privilegeAndTable struct {
 }
 
 func (s *schemaFetcher) fetchPolicies(ctx context.Context) ([]policyAndTable, error) {
-	rawPolicies, err := s.q.GetPolicies(ctx)
+	rawPolicies, err := query0(ctx, s.pool, (*queries.Queries).GetPolicies)
 	if err != nil {
 		return nil, fmt.Errorf("GetPolicies: %w", err)
 	}
@@ -1418,7 +1430,7 @@ func (s *schemaFetcher) fetchPolicies(ctx context.Context) ([]policyAndTable, er
 }
 
 func (s *schemaFetcher) fetchPrivileges(ctx context.Context) ([]privilegeAndTable, error) {
-	rawPrivileges, err := s.q.GetTablePrivileges(ctx)
+	rawPrivileges, err := query0(ctx, s.pool, (*queries.Queries).GetTablePrivileges)
 	if err != nil {
 		return nil, fmt.Errorf("GetTablePrivileges: %w", err)
 	}
@@ -1455,7 +1467,7 @@ func (s *schemaFetcher) fetchPrivileges(ctx context.Context) ([]privilegeAndTabl
 }
 
 func (s *schemaFetcher) fetchTriggers(ctx context.Context) ([]Trigger, error) {
-	rawTriggers, err := s.q.GetTriggers(ctx)
+	rawTriggers, err := query0(ctx, s.pool, (*queries.Queries).GetTriggers)
 	if err != nil {
 		return nil, fmt.Errorf("GetTriggers: %w", err)
 	}
@@ -1486,7 +1498,7 @@ func (s *schemaFetcher) fetchTriggers(ctx context.Context) ([]Trigger, error) {
 }
 
 func (s *schemaFetcher) fetchViews(ctx context.Context) ([]View, error) {
-	rawViews, err := s.q.GetViews(ctx)
+	rawViews, err := query0(ctx, s.pool, (*queries.Queries).GetViews)
 	if err != nil {
 		return nil, fmt.Errorf("GetViews: %w", err)
 	}
@@ -1524,7 +1536,7 @@ func (s *schemaFetcher) fetchViews(ctx context.Context) ([]View, error) {
 }
 
 func (s *schemaFetcher) fetchMaterializedViews(ctx context.Context) ([]MaterializedView, error) {
-	rawMaterializedViews, err := s.q.GetMaterializedViews(ctx)
+	rawMaterializedViews, err := query0(ctx, s.pool, (*queries.Queries).GetMaterializedViews)
 	if err != nil {
 		return nil, fmt.Errorf("GetMaterializedViews: %w", err)
 	}
