@@ -6,13 +6,9 @@ import (
 	"github.com/stripe/pg-schema-diff/pkg/diff"
 )
 
-// By default, a session's search_path is "$user", public, so a schema named after the role running the migration is
-// searched before public. A role that is allowed to create a schema can use this to shadow a function in public: an
-// unqualified reference in the generated SQL then resolves to the function in the attacker's schema, which runs with
-// the migration role's privileges. The acceptance tests connect as the "postgres" role.
-//
-// Postgres omits the schema of an object that is visible on the search_path when it deparses an expression, so the
-// generated SQL must not be built from text that was deparsed with the session's search_path.
+// The default search_path is "$user", public, so a schema named after the migration role is searched before public.
+// If generated SQL leaves out the schema of a function in public, it can resolve to a same-named function in that
+// schema and run it with the migration role's privileges. The acceptance tests connect as "postgres".
 const shadowSchemaDDL = `
     CREATE SCHEMA postgres;
     CREATE FUNCTION postgres.gen_id() RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$
@@ -24,9 +20,8 @@ const shadowSchemaDDL = `
 
 var searchPathAcceptanceTestCases = []acceptanceTestCase{
 	{
-		// Adding a column with a default evaluates the default, so if the default were resolved to the shadowing
-		// function, the migration would fail (an attacker's function would run instead).
-		name: "Schema-qualified function in a column default is not redirected to a schema named after the migration role",
+		// Adding a column evaluates its default, so the migration fails if it resolves to the shadowing function.
+		name: "Column default function is not shadowed by a schema named after the migration role",
 		oldSchemaDDL: []string{
 			`
             CREATE FUNCTION public.gen_id() RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT 1 $$;
@@ -40,7 +35,6 @@ var searchPathAcceptanceTestCases = []acceptanceTestCase{
             CREATE TABLE public.foobar(name text, id int DEFAULT public.gen_id());
 			`,
 		},
-		// The shadowing schema is not part of the schema being managed
 		planOpts: []diff.PlanOpt{diff.WithIncludeSchemas("public")},
 		expectedDBSchemaDDL: []string{
 			`
@@ -54,10 +48,9 @@ var searchPathAcceptanceTestCases = []acceptanceTestCase{
 		},
 	},
 	{
-		// Creating a view does not evaluate the function, but the view would silently be bound to the shadowing
-		// function. The acceptance tests compare the migrated database against the target schema, so this fails if the
-		// view does not reference public.gen_id().
-		name: "Schema-qualified function in a view is not redirected to a schema named after the migration role",
+		// Creating a view doesn't evaluate the function, so the final schema comparison catches a view bound to the
+		// shadowing function.
+		name: "View function is not shadowed by a schema named after the migration role",
 		oldSchemaDDL: []string{
 			`
             CREATE FUNCTION public.gen_id() RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT 1 $$;
@@ -83,7 +76,6 @@ var searchPathAcceptanceTestCases = []acceptanceTestCase{
 		},
 	},
 	{
-		// Changing a default that is already stored qualified must still produce a plan that is qualified.
 		name: "Altering a column default that references a function in public",
 		oldSchemaDDL: []string{
 			`

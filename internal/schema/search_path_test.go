@@ -9,13 +9,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stripe/pg-schema-diff/internal/pgengine"
+	"github.com/stripe/pg-schema-diff/internal/queries"
 )
 
-// Postgres omits the schema of an object that is visible on the session's search_path when it deparses an expression, a
-// type, a view, etc. The SQL generated from the fetched schema is later executed with a different search_path, so if
-// the fetched text depended on the session's search_path, the generated SQL could resolve to a different object than
-// the one in the schema, e.g., an identically named function created in a schema named after the migration role.
-func TestGetSchema_ResultDoesNotDependOnSessionSearchPath(t *testing.T) {
+// Postgres omits the schema of objects visible on the search_path when deparsing, so the fetched schema must not
+// depend on the caller's search_path.
+func TestGetSchema_IsIndependentOfSearchPath(t *testing.T) {
 	engine, err := pgengine.StartEngine()
 	require.NoError(t, err)
 	defer engine.Close()
@@ -24,9 +23,9 @@ func TestGetSchema_ResultDoesNotDependOnSessionSearchPath(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, db.DropDB()) }()
 
-	connPool, err := sql.Open("pgx", db.GetDSN())
+	sqlDB, err := sql.Open("pgx", db.GetDSN())
 	require.NoError(t, err)
-	defer connPool.Close()
+	defer sqlDB.Close()
 
 	for _, stmt := range []string{
 		`CREATE FUNCTION public.gen_id() RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT 1 $$`,
@@ -39,13 +38,13 @@ func TestGetSchema_ResultDoesNotDependOnSessionSearchPath(t *testing.T) {
 		`CREATE VIEW public.foobar_view AS SELECT id, public.gen_id() AS gen FROM public.foobar`,
 		`CREATE INDEX foobar_idx ON public.foobar (public.gen_id(), id)`,
 	} {
-		_, err := connPool.Exec(stmt)
+		_, err := sqlDB.Exec(stmt)
 		require.NoError(t, err, stmt)
 	}
 
-	fetch := func(t *testing.T, searchPath string) Schema {
+	getSchemaWithSearchPath := func(t *testing.T, searchPath string) Schema {
 		t.Helper()
-		conn, err := connPool.Conn(context.Background())
+		conn, err := sqlDB.Conn(context.Background())
 		require.NoError(t, err)
 		defer conn.Close()
 		if searchPath != "" {
@@ -57,38 +56,32 @@ func TestGetSchema_ResultDoesNotDependOnSessionSearchPath(t *testing.T) {
 		return s.Normalize()
 	}
 
-	// The default search_path ("$user", public) and an explicit one make public.gen_id() visible, so Postgres would
-	// have omitted its schema.
-	fromDefaultPath := fetch(t, "")
-	fromPublicOnly := fetch(t, "public")
-	fromCatalogOnly := fetch(t, "pg_catalog")
-	assert.Equal(t, fromCatalogOnly, fromDefaultPath)
-	assert.Equal(t, fromCatalogOnly, fromPublicOnly)
+	// Under the default and "public" search_paths, Postgres would omit the schema of public.gen_id().
+	defaultSchema := getSchemaWithSearchPath(t, "")
+	assert.Equal(t, getSchemaWithSearchPath(t, "pg_catalog"), defaultSchema)
+	assert.Equal(t, getSchemaWithSearchPath(t, "public"), defaultSchema)
 
-	// And the object is referred to by its schema-qualified name
-	require.Len(t, fromDefaultPath.Tables, 1)
-	cols := map[string]Column{}
-	for _, col := range fromDefaultPath.Tables[0].Columns {
-		cols[col.Name] = col
+	require.Len(t, defaultSchema.Tables, 1)
+	columnsByName := map[string]Column{}
+	for _, col := range defaultSchema.Tables[0].Columns {
+		columnsByName[col.Name] = col
 	}
-	assert.Equal(t, "public.gen_id()", cols["id"].Default)
-	assert.Equal(t, "public.some_enum", cols["kind"].Type)
-	assert.Contains(t, fromDefaultPath.Tables[0].CheckConstraints[0].Expression, "public.gen_id()")
-	require.Len(t, fromDefaultPath.Views, 1)
-	assert.Contains(t, fromDefaultPath.Views[0].ViewDefinition, "public.gen_id()")
-	assert.Contains(t, fromDefaultPath.Views[0].ViewDefinition, "public.foobar")
-	var idxDef string
-	for _, idx := range fromDefaultPath.Indexes {
+	assert.Equal(t, "public.gen_id()", columnsByName["id"].Default)
+	assert.Equal(t, "public.some_enum", columnsByName["kind"].Type)
+	assert.Contains(t, defaultSchema.Tables[0].CheckConstraints[0].Expression, "public.gen_id()")
+	require.Len(t, defaultSchema.Views, 1)
+	assert.Contains(t, defaultSchema.Views[0].ViewDefinition, "public.gen_id()")
+	assert.Contains(t, defaultSchema.Views[0].ViewDefinition, "public.foobar")
+	var indexDef string
+	for _, idx := range defaultSchema.Indexes {
 		if idx.Name == "foobar_idx" {
-			idxDef = string(idx.GetIndexDefStmt)
+			indexDef = string(idx.GetIndexDefStmt)
 		}
 	}
-	assert.Contains(t, idxDef, "public.gen_id()")
+	assert.Contains(t, indexDef, "public.gen_id()")
 }
 
-// GetSchema has to change the session's search_path to get a stable result, but it must leave the connections it was
-// given the way it found them.
-func TestGetSchema_RestoresSessionSearchPath(t *testing.T) {
+func TestGetSchema_RestoresSearchPath(t *testing.T) {
 	engine, err := pgengine.StartEngine()
 	require.NoError(t, err)
 	defer engine.Close()
@@ -97,25 +90,23 @@ func TestGetSchema_RestoresSessionSearchPath(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, db.DropDB()) }()
 
-	connPool, err := sql.Open("pgx", db.GetDSN())
+	sqlDB, err := sql.Open("pgx", db.GetDSN())
 	require.NoError(t, err)
-	defer connPool.Close()
+	defer sqlDB.Close()
 
-	_, err = connPool.Exec(`CREATE TABLE public.foobar(id int)`)
+	_, err = sqlDB.Exec(`CREATE TABLE public.foobar(id int)`)
 	require.NoError(t, err)
 
-	showSearchPath := func(t *testing.T, q interface {
-		QueryRowContext(context.Context, string, ...interface{}) *sql.Row
-	}) string {
+	showSearchPath := func(t *testing.T, q queries.DBTX) string {
 		t.Helper()
-		var sp string
-		require.NoError(t, q.QueryRowContext(context.Background(), "SHOW search_path").Scan(&sp))
-		return sp
+		var searchPath string
+		require.NoError(t, q.QueryRowContext(context.Background(), "SHOW search_path").Scan(&searchPath))
+		return searchPath
 	}
-	defaultSearchPath := showSearchPath(t, connPool)
+	defaultSearchPath := showSearchPath(t, sqlDB)
 
-	t.Run("connection keeps its own search_path", func(t *testing.T) {
-		conn, err := connPool.Conn(context.Background())
+	t.Run("connection", func(t *testing.T) {
+		conn, err := sqlDB.Conn(context.Background())
 		require.NoError(t, err)
 		defer conn.Close()
 		_, err = conn.ExecContext(context.Background(), "SET search_path TO pg_temp, public")
@@ -129,18 +120,19 @@ func TestGetSchema_RestoresSessionSearchPath(t *testing.T) {
 		assert.Equal(t, before, showSearchPath(t, conn))
 	})
 
-	t.Run("pool does not leak the pinned search_path to other users of the pool", func(t *testing.T) {
+	t.Run("pool", func(t *testing.T) {
+		const maxConns = 4
 		pool, err := sql.Open("pgx", db.GetDSN())
 		require.NoError(t, err)
 		defer pool.Close()
-		pool.SetMaxOpenConns(4)
+		pool.SetMaxOpenConns(maxConns)
 
 		_, err = GetSchema(context.Background(), pool)
 		require.NoError(t, err)
 
-		// Hold every connection the pool might have opened, so that each of them is checked
+		// Hold every connection the pool may have opened so each one is checked.
 		var conns []*sql.Conn
-		for i := 0; i < 4; i++ {
+		for i := 0; i < maxConns; i++ {
 			conn, err := pool.Conn(context.Background())
 			require.NoError(t, err)
 			conns = append(conns, conn)
@@ -151,7 +143,7 @@ func TestGetSchema_RestoresSessionSearchPath(t *testing.T) {
 		}
 	})
 
-	t.Run("pool with a single connection does not deadlock", func(t *testing.T) {
+	t.Run("pool of one connection does not deadlock", func(t *testing.T) {
 		pool, err := sql.Open("pgx", db.GetDSN())
 		require.NoError(t, err)
 		defer pool.Close()
@@ -164,8 +156,8 @@ func TestGetSchema_RestoresSessionSearchPath(t *testing.T) {
 		assert.Equal(t, defaultSearchPath, showSearchPath(t, pool))
 	})
 
-	t.Run("transaction keeps its own search_path", func(t *testing.T) {
-		tx, err := connPool.BeginTx(context.Background(), nil)
+	t.Run("transaction", func(t *testing.T) {
+		tx, err := sqlDB.BeginTx(context.Background(), nil)
 		require.NoError(t, err)
 		defer tx.Rollback()
 		_, err = tx.ExecContext(context.Background(), "SET LOCAL search_path TO pg_temp, public")
