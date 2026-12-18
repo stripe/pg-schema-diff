@@ -115,6 +115,30 @@ func (suite *planGeneratorTestSuite) TestGenerate() {
 	suite.NoError(err)
 }
 
+func (suite *planGeneratorTestSuite) TestGenerate_EqualSchemasWithDifferentSearchPaths() {
+	ctx := suite.T().Context()
+	suite.mustApplyDDLToTestDb([]string{`CREATE TABLE public.foobar (id serial)`})
+	pool := suite.mustGetTestDBPool()
+	defer pool.Close()
+	from, err := pool.Conn(ctx)
+	suite.Require().NoError(err)
+	defer from.Close()
+	to, err := pool.Conn(ctx)
+	suite.Require().NoError(err)
+	defer to.Close()
+	_, err = from.ExecContext(ctx, `SET search_path TO public`)
+	suite.Require().NoError(err)
+	_, err = to.ExecContext(ctx, `SET search_path TO pg_catalog`)
+	suite.Require().NoError(err)
+
+	plan, err := Generate(ctx, DBSchemaSource(from), DBSchemaSource(to), WithDoNotValidatePlan())
+	suite.Require().NoError(err)
+	suite.Empty(plan.Statements)
+	hash, err := externalschema.GetSchemaHash(ctx, to)
+	suite.Require().NoError(err)
+	suite.Equal(hash, plan.CurrentSchemaHash)
+}
+
 func (suite *planGeneratorTestSuite) TestGeneratePlan_SchemaSourceErr() {
 	tempDbFactory := suite.mustBuildTempDbFactory(context.Background())
 	defer tempDbFactory.Close()

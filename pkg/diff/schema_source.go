@@ -131,8 +131,8 @@ type dbSchemaSource struct {
 	queryable sqldb.Queryable
 }
 
-// DBSchemaSource returns a SchemaSource that returns a schema based on the provided queryable. It is recommended
-// that the sqldb.Queryable is a *sql.DB with a max # of connections set.
+// DBSchemaSource reads a schema from a *sql.DB, idle *sql.Conn, *sql.Tx, or a wrapper
+// exposing BeginTx as described by [sqldb.Queryable].
 func DBSchemaSource(queryable sqldb.Queryable) SchemaSource {
 	return &dbSchemaSource{queryable: queryable}
 }

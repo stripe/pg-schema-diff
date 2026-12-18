@@ -4,14 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v4"
 	"github.com/mitchellh/hashstructure/v2"
-	"github.com/stripe/pg-schema-diff/internal/concurrent"
 	"github.com/stripe/pg-schema-diff/internal/queries"
 )
 
@@ -575,20 +576,8 @@ type getSchemaOptions struct {
 	excludeSchemas []string
 }
 
-// GetSchema fetches the database schema. It is a non-atomic operation.
-func GetSchema(ctx context.Context, db queries.DBTX, opts ...GetSchemaOpt) (Schema, error) {
-	// To allow backwards compatibility with connections, we will not use concurrency if passed in a db that is not a
-	// *sql.DB. This is because not all implementations are thread safe, e.g., pgx.Connection.
-	//
-	// In the future, we should maybe create options where users can pass in a DB pool (WithPool(db) or WithConnection(db))
-	// and we can set concurrency to 1 if the passed in db is not a *sql.DB.
-	goroutineRunnerFactory := concurrent.NewSynchronousGoroutineRunner
-	if _, ok := db.(*sql.DB); ok {
-		goroutineRunnerFactory = func() concurrent.GoroutineRunner {
-			return concurrent.NewGoroutineLimiter(50)
-		}
-	}
-
+// GetSchema reads the catalog in a read-only transaction or a savepoint on a caller's *sql.Tx.
+func GetSchema(ctx context.Context, db queries.DBTX, opts ...GetSchemaOpt) (result Schema, err error) {
 	options := getSchemaOptions{}
 	for _, opt := range opts {
 		opt(&options)
@@ -599,11 +588,54 @@ func GetSchema(ctx context.Context, db queries.DBTX, opts ...GetSchemaOpt) (Sche
 		return Schema{}, fmt.Errorf("building name filter: %w", err)
 	}
 
-	return (&schemaFetcher{
-		q:                      queries.New(db),
-		goroutineRunnerFactory: goroutineRunnerFactory,
-		nameFilter:             nameFilter,
-	}).getSchema(ctx)
+	tx, rollback, err := beginSchemaRead(ctx, db)
+	if err != nil {
+		return Schema{}, err
+	}
+	defer func() {
+		if rollbackErr := rollback(); rollbackErr != nil {
+			result = Schema{}
+			err = errors.Join(err, fmt.Errorf("rolling back schema read: %w", rollbackErr))
+		}
+	}()
+
+	// PostgreSQL omits schema qualifiers for objects visible on the search path.
+	if _, err := tx.ExecContext(ctx, `SET LOCAL search_path = ''`); err != nil {
+		return Schema{}, fmt.Errorf("setting search_path for schema read: %w", err)
+	}
+	fetcher := schemaFetcher{q: queries.New(tx), nameFilter: nameFilter}
+	return fetcher.getSchema(ctx)
+}
+
+type transactionStarter interface {
+	BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
+}
+
+func beginSchemaRead(ctx context.Context, db queries.DBTX) (*sql.Tx, func() error, error) {
+	switch db := db.(type) {
+	case *sql.Tx:
+		if _, err := db.ExecContext(ctx, `SAVEPOINT pgsd_schema_read`); err != nil {
+			return nil, nil, fmt.Errorf("creating schema read savepoint: %w", err)
+		}
+		return db, func() error {
+			// ROLLBACK TO undoes SET LOCAL and recovers from failed catalog queries.
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			if _, err := db.ExecContext(cleanupCtx, `ROLLBACK TO SAVEPOINT pgsd_schema_read`); err != nil {
+				return err
+			}
+			_, err := db.ExecContext(cleanupCtx, `RELEASE SAVEPOINT pgsd_schema_read`)
+			return err
+		}, nil
+	case transactionStarter:
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return nil, nil, fmt.Errorf("starting schema read: %w", err)
+		}
+		return tx, tx.Rollback, nil
+	default:
+		return nil, nil, fmt.Errorf("cannot read schema from %T: pass *sql.DB, *sql.Conn, *sql.Tx or a wrapper exposing BeginTx", db)
+	}
 }
 
 func buildNameFilter(options getSchemaOptions) (nameFilter, error) {
@@ -658,169 +690,69 @@ func buildExcludeSchemasFilter(schemas []string) nameFilter {
 	return andNameFilter(filters...)
 }
 
-type (
-	schemaFetcher struct {
-		q *queries.Queries
-		// goroutineRunnerFactory is a factory function that returns a GoroutineRunner. We need to be able to construct
-		// multiple GoroutineRunners to avoid deadlock created by circular dependencies of submitted go routines.
-		goroutineRunnerFactory func() concurrent.GoroutineRunner
-		// nameFilter is a filter that determines which schema objects to include in the schema via their
-		// schema name and object name.
-		//
-		// Currently, we don't do any sort of validation to ensure that all dependencies are included, so users might
-		// experience unexpected outcomes if they accidentally filter out a dependency of an object they are trying to
-		// diff. In the future, we might want to add some sort of validation layer to ensure that all dependencies are included
-		// and error out otherwise.
-		//
-		// Examples of dependencies that could be filtered out include the functions used by triggers and the parent
-		// tables of partitions.
-		nameFilter nameFilter
-	}
-)
+type schemaFetcher struct {
+	q *queries.Queries
+	// Filters can exclude dependencies, such as a partition's parent table.
+	nameFilter nameFilter
+}
 
 func (s *schemaFetcher) getSchema(ctx context.Context) (Schema, error) {
-	goroutineRunner := s.goroutineRunnerFactory()
-
-	namedSchemasFuture, err := concurrent.SubmitFuture(ctx, goroutineRunner, func() ([]NamedSchema, error) {
-		return s.fetchNamedSchemas(ctx)
-	})
-	if err != nil {
-		return Schema{}, fmt.Errorf("starting named schemas future: %w", err)
-	}
-
-	extensionsFuture, err := concurrent.SubmitFuture(ctx, goroutineRunner, func() ([]Extension, error) {
-		return s.fetchExtensions(ctx)
-	})
-	if err != nil {
-		return Schema{}, fmt.Errorf("starting extensions future: %w", err)
-	}
-
-	enumsFuture, err := concurrent.SubmitFuture(ctx, goroutineRunner, func() ([]Enum, error) {
-		return s.fetchEnums(ctx)
-	})
-	if err != nil {
-		return Schema{}, fmt.Errorf("starting enums future: %w", err)
-	}
-
-	tablesFuture, err := concurrent.SubmitFuture(ctx, goroutineRunner, func() ([]Table, error) {
-		return s.fetchTables(ctx)
-	})
-	if err != nil {
-		return Schema{}, fmt.Errorf("starting tables future: %w", err)
-	}
-
-	indexesFuture, err := concurrent.SubmitFuture(ctx, goroutineRunner, func() ([]Index, error) {
-		return s.fetchIndexes(ctx)
-	})
-	if err != nil {
-		return Schema{}, fmt.Errorf("starting indexes future: %w", err)
-	}
-
-	fkConsFuture, err := concurrent.SubmitFuture(ctx, goroutineRunner, func() ([]ForeignKeyConstraint, error) {
-		return s.fetchForeignKeyCons(ctx)
-	})
-	if err != nil {
-		return Schema{}, fmt.Errorf("starting foreign key constraints future: %w", err)
-	}
-
-	sequencesFuture, err := concurrent.SubmitFuture(ctx, goroutineRunner, func() ([]Sequence, error) {
-		return s.fetchSequences(ctx)
-	})
-	if err != nil {
-		return Schema{}, fmt.Errorf("starting sequences future: %w", err)
-	}
-
-	functionsFuture, err := concurrent.SubmitFuture(ctx, goroutineRunner, func() ([]Function, error) {
-		return s.fetchFunctions(ctx)
-	})
-	if err != nil {
-		return Schema{}, fmt.Errorf("starting functions future: %w", err)
-	}
-
-	proceduresFuture, err := concurrent.SubmitFuture(ctx, goroutineRunner, func() ([]Procedure, error) {
-		return s.fetchProcedures(ctx)
-	})
-	if err != nil {
-		return Schema{}, fmt.Errorf("starting functions future: %w", err)
-	}
-
-	triggersFuture, err := concurrent.SubmitFuture(ctx, goroutineRunner, func() ([]Trigger, error) {
-		return s.fetchTriggers(ctx)
-	})
-	if err != nil {
-		return Schema{}, fmt.Errorf("starting triggers future: %w", err)
-	}
-
-	viewsFuture, err := concurrent.SubmitFuture(ctx, goroutineRunner, func() ([]View, error) {
-		return s.fetchViews(ctx)
-	})
-	if err != nil {
-		return Schema{}, fmt.Errorf("starting views future: %w", err)
-	}
-
-	materializedViewsFuture, err := concurrent.SubmitFuture(ctx, goroutineRunner, func() ([]MaterializedView, error) {
-		return s.fetchMaterializedViews(ctx)
-	})
-	if err != nil {
-		return Schema{}, fmt.Errorf("starting materialized views future: %w", err)
-	}
-
-	schemas, err := namedSchemasFuture.Get(ctx)
+	schemas, err := s.fetchNamedSchemas(ctx)
 	if err != nil {
 		return Schema{}, fmt.Errorf("getting named schemas: %w", err)
 	}
 
-	extensions, err := extensionsFuture.Get(ctx)
+	extensions, err := s.fetchExtensions(ctx)
 	if err != nil {
 		return Schema{}, fmt.Errorf("getting extensions: %w", err)
 	}
 
-	enums, err := enumsFuture.Get(ctx)
+	enums, err := s.fetchEnums(ctx)
 	if err != nil {
 		return Schema{}, fmt.Errorf("getting enums: %w", err)
 	}
 
-	tables, err := tablesFuture.Get(ctx)
+	tables, err := s.fetchTables(ctx)
 	if err != nil {
 		return Schema{}, fmt.Errorf("getting tables: %w", err)
 	}
 
-	indexes, err := indexesFuture.Get(ctx)
+	indexes, err := s.fetchIndexes(ctx)
 	if err != nil {
 		return Schema{}, fmt.Errorf("getting indexes: %w", err)
 	}
 
-	fkCons, err := fkConsFuture.Get(ctx)
+	fkCons, err := s.fetchForeignKeyCons(ctx)
 	if err != nil {
 		return Schema{}, fmt.Errorf("getting foreign key constraints: %w", err)
 	}
 
-	sequences, err := sequencesFuture.Get(ctx)
+	sequences, err := s.fetchSequences(ctx)
 	if err != nil {
 		return Schema{}, fmt.Errorf("getting sequences: %w", err)
 	}
 
-	functions, err := functionsFuture.Get(ctx)
+	functions, err := s.fetchFunctions(ctx)
 	if err != nil {
 		return Schema{}, fmt.Errorf("getting functions: %w", err)
 	}
 
-	procedures, err := proceduresFuture.Get(ctx)
+	procedures, err := s.fetchProcedures(ctx)
 	if err != nil {
 		return Schema{}, fmt.Errorf("getting procedures: %w", err)
 	}
 
-	triggers, err := triggersFuture.Get(ctx)
+	triggers, err := s.fetchTriggers(ctx)
 	if err != nil {
 		return Schema{}, fmt.Errorf("getting triggers: %w", err)
 	}
 
-	views, err := viewsFuture.Get(ctx)
+	views, err := s.fetchViews(ctx)
 	if err != nil {
 		return Schema{}, fmt.Errorf("getting views: %w", err)
 	}
 
-	materializedViews, err := materializedViewsFuture.Get(ctx)
+	materializedViews, err := s.fetchMaterializedViews(ctx)
 	if err != nil {
 		return Schema{}, fmt.Errorf("getting materialized views: %w", err)
 	}
@@ -929,6 +861,22 @@ func (s *schemaFetcher) fetchTables(ctx context.Context) ([]Table, error) {
 	if err != nil {
 		return nil, fmt.Errorf("GetTables(): %w", err)
 	}
+	if len(rawTables) == 0 {
+		return nil, nil
+	}
+
+	tableOIDs := make([]int64, len(rawTables))
+	for i, table := range rawTables {
+		tableOIDs[i] = table.TableOid
+	}
+	rawColumns, err := s.q.GetColumnsForTables(ctx, tableOIDs)
+	if err != nil {
+		return nil, fmt.Errorf("GetColumnsForTables(): %w", err)
+	}
+	columnsByTable := make(map[int64][]queries.GetColumnsForTablesRow, len(rawTables))
+	for _, col := range rawColumns {
+		columnsByTable[col.TableOid] = append(columnsByTable[col.TableOid], col)
+	}
 
 	checkCons, err := s.fetchCheckCons(ctx)
 	if err != nil {
@@ -957,21 +905,9 @@ func (s *schemaFetcher) fetchTables(ctx context.Context) ([]Table, error) {
 		privilegesByTable[p.table.GetFQEscapedName()] = append(privilegesByTable[p.table.GetFQEscapedName()], p.privilege)
 	}
 
-	goroutineRunner := s.goroutineRunnerFactory()
-	var tableFutures []concurrent.Future[Table]
-	for _, _rawTable := range rawTables {
-		rawTable := _rawTable // Capture loop variables for go routine
-		tableFuture, err := concurrent.SubmitFuture(ctx, goroutineRunner, func() (Table, error) {
-			return s.buildTable(ctx, rawTable, checkConsByTable, policiesByTable, privilegesByTable)
-		})
-		if err != nil {
-			return nil, fmt.Errorf("starting table future: %w", err)
-		}
-		tableFutures = append(tableFutures, tableFuture)
-	}
-	tables, err := concurrent.GetAll(ctx, tableFutures...)
-	if err != nil {
-		return nil, fmt.Errorf("getting tables: %w", err)
+	tables := make([]Table, 0, len(rawTables))
+	for _, table := range rawTables {
+		tables = append(tables, buildTable(table, columnsByTable[table.TableOid], checkConsByTable, policiesByTable, privilegesByTable))
 	}
 
 	tables = filterSliceByName(
@@ -985,17 +921,13 @@ func (s *schemaFetcher) fetchTables(ctx context.Context) ([]Table, error) {
 	return tables, nil
 }
 
-func (s *schemaFetcher) buildTable(
-	ctx context.Context,
+func buildTable(
 	table queries.GetTablesRow,
+	rawColumns []queries.GetColumnsForTablesRow,
 	checkConsByTable map[string][]CheckConstraint,
 	policiesByTable map[string][]Policy,
 	privilegesByTable map[string][]TablePrivilege,
-) (Table, error) {
-	rawColumns, err := s.q.GetColumnsForTable(ctx, table.Oid)
-	if err != nil {
-		return Table{}, fmt.Errorf("GetColumnsForTable(%s): %w", table.Oid, err)
-	}
+) Table {
 	var columns []Column
 	for _, column := range rawColumns {
 		collation := SchemaQualifiedName{}
@@ -1064,7 +996,7 @@ func (s *schemaFetcher) buildTable(
 
 		ParentTable: parentTable,
 		ForValues:   table.PartitionForValues,
-	}, nil
+	}
 }
 
 type checkConstraintAndTable struct {
@@ -1079,30 +1011,16 @@ func (s *schemaFetcher) fetchCheckCons(ctx context.Context) ([]checkConstraintAn
 		return nil, fmt.Errorf("GetCheckConstraints: %w", err)
 	}
 
-	goroutineRunner := s.goroutineRunnerFactory()
-	var ccFutures []concurrent.Future[checkConstraintAndTable]
-	for _, _rawCC := range rawCheckCons {
-		rawCC := _rawCC // Capture loop variable for go routine
-		f, err := concurrent.SubmitFuture(ctx, goroutineRunner, func() (checkConstraintAndTable, error) {
-			cc, err := s.buildCheckConstraint(ctx, rawCC)
-			if err != nil {
-				return checkConstraintAndTable{}, fmt.Errorf("building check constraint: %w", err)
-			}
-			return checkConstraintAndTable{
-				checkConstraint: cc,
-				table:           buildNameFromUnescaped(rawCC.TableName, rawCC.TableSchemaName),
-			}, nil
-		})
+	ccs := make([]checkConstraintAndTable, 0, len(rawCheckCons))
+	for _, rawCC := range rawCheckCons {
+		cc, err := s.buildCheckConstraint(ctx, rawCC)
 		if err != nil {
-			return nil, fmt.Errorf("starting check constraint future: %w", err)
+			return nil, fmt.Errorf("building check constraint: %w", err)
 		}
-
-		ccFutures = append(ccFutures, f)
-	}
-
-	ccs, err := concurrent.GetAll(ctx, ccFutures...)
-	if err != nil {
-		return nil, fmt.Errorf("getting check constraints: %w", err)
+		ccs = append(ccs, checkConstraintAndTable{
+			checkConstraint: cc,
+			table:           buildNameFromUnescaped(rawCC.TableName, rawCC.TableSchemaName),
+		})
 	}
 
 	ccs = filterSliceByName(
@@ -1285,22 +1203,13 @@ func (s *schemaFetcher) fetchFunctions(ctx context.Context) ([]Function, error) 
 		return nil, fmt.Errorf("GetProcs: %w", err)
 	}
 
-	goroutineRunner := s.goroutineRunnerFactory()
-	var functionFutures []concurrent.Future[Function]
-	for _, _rawFunction := range rawFunctions {
-		rawFunction := _rawFunction // Capture loop variable for go routine
-		f, err := concurrent.SubmitFuture(ctx, goroutineRunner, func() (Function, error) {
-			return s.buildFunction(ctx, rawFunction)
-		})
+	functions := make([]Function, 0, len(rawFunctions))
+	for _, rawFunction := range rawFunctions {
+		function, err := s.buildFunction(ctx, rawFunction)
 		if err != nil {
-			return nil, fmt.Errorf("starting function future: %w", err)
+			return nil, fmt.Errorf("building function: %w", err)
 		}
-		functionFutures = append(functionFutures, f)
-	}
-
-	functions, err := concurrent.GetAll(ctx, functionFutures...)
-	if err != nil {
-		return nil, fmt.Errorf("getting functions: %w", err)
+		functions = append(functions, function)
 	}
 
 	functions = filterSliceByName(

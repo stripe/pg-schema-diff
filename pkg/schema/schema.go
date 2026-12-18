@@ -15,10 +15,8 @@ var (
 	WithExcludeSchemas = internalschema.WithExcludeSchemas
 )
 
-// GetSchemaHash hash gets the hash of the target schema. It can be used to compare against the hash in the migration
-// plan to determine if the plan is still valid.
-//
-// We do not expose the Schema struct yet because it is subject to change, and we do not want folks depending on its API.
+// GetSchemaHash returns the schema hash for comparison with a migration plan.
+// Pass a *sql.DB, idle *sql.Conn, *sql.Tx, or a wrapper exposing BeginTx as described by [sqldb.Queryable].
 func GetSchemaHash(ctx context.Context, queryable sqldb.Queryable, opts ...GetSchemaOpt) (string, error) {
 	schema, err := internalschema.GetSchema(ctx, queryable, opts...)
 	if err != nil {
