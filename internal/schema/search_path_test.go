@@ -12,8 +12,6 @@ import (
 	"github.com/stripe/pg-schema-diff/internal/queries"
 )
 
-// Postgres omits the schema of objects visible on the search_path when deparsing, so the fetched schema must not
-// depend on the caller's search_path.
 func TestGetSchema_IsIndependentOfSearchPath(t *testing.T) {
 	engine, err := pgengine.StartEngine()
 	require.NoError(t, err)
@@ -56,7 +54,6 @@ func TestGetSchema_IsIndependentOfSearchPath(t *testing.T) {
 		return s.Normalize()
 	}
 
-	// Under the default and "public" search_paths, Postgres would omit the schema of public.gen_id().
 	defaultSchema := getSchemaWithSearchPath(t, "")
 	assert.Equal(t, getSchemaWithSearchPath(t, "pg_catalog"), defaultSchema)
 	assert.Equal(t, getSchemaWithSearchPath(t, "public"), defaultSchema)
@@ -81,8 +78,7 @@ func TestGetSchema_IsIndependentOfSearchPath(t *testing.T) {
 	assert.Contains(t, indexDef, "public.gen_id()")
 }
 
-// The queries that fetch the schema call built-ins without a schema. Under the default search_path, a function in
-// public with a closer argument match is called instead of the built-in, with the caller's privileges.
+// A closer argument match in public can take precedence over a built-in.
 func TestGetSchema_IntrospectionIgnoresUserFunctions(t *testing.T) {
 	engine, err := pgengine.StartEngine()
 	require.NoError(t, err)
@@ -109,7 +105,7 @@ func TestGetSchema_IntrospectionIgnoresUserFunctions(t *testing.T) {
 		require.NoError(t, err, stmt)
 	}
 
-	// Sanity check: the decoys are called by queries that run with the default search_path.
+	// Verify the decoys are reachable on the default path.
 	ctx := context.Background()
 	unpinnedQueries := queries.New(sqlDB)
 	_, err = unpinnedQueries.GetSequences(ctx)
@@ -136,7 +132,7 @@ func TestGetSchema_RestoresSearchPath(t *testing.T) {
 	require.NoError(t, err)
 	defer sqlDB.Close()
 
-	_, err = sqlDB.Exec(`CREATE TABLE public.foobar(id int)`)
+	_, err = sqlDB.Exec(`CREATE TABLE public.foobar(id serial)`)
 	require.NoError(t, err)
 
 	showSearchPath := func(t *testing.T, q queries.DBTX) string {
@@ -146,6 +142,39 @@ func TestGetSchema_RestoresSearchPath(t *testing.T) {
 		return searchPath
 	}
 	defaultSearchPath := showSearchPath(t, sqlDB)
+
+	newPool := func(t *testing.T, maxConns int) *sql.DB {
+		t.Helper()
+		pool, err := sql.Open("pgx", db.GetDSN())
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, pool.Close()) })
+		pool.SetMaxOpenConns(maxConns)
+		return pool
+	}
+
+	t.Run("pool with one free connection", func(t *testing.T) {
+		pool := newPool(t, 2)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		held, err := pool.Conn(ctx)
+		require.NoError(t, err)
+		defer held.Close()
+
+		s, err := GetSchema(ctx, pool)
+		require.NoError(t, err)
+		require.Equal(t, 1, pool.Stats().InUse)
+		require.Len(t, s.Tables, 1)
+		require.Len(t, s.Tables[0].Columns, 1)
+		require.Equal(t, "nextval('public.foobar_id_seq'::regclass)", s.Tables[0].Columns[0].Default)
+		assert.Equal(t, defaultSearchPath, showSearchPath(t, pool))
+	})
+
+	t.Run("pool wrappers", func(t *testing.T) {
+		_, err := GetSchema(t.Context(), struct{ *sql.DB }{sqlDB})
+		require.NoError(t, err)
+		_, err = GetSchema(t.Context(), struct{ queries.DBTX }{sqlDB})
+		require.ErrorContains(t, err, "BeginTx")
+	})
 
 	t.Run("connection", func(t *testing.T) {
 		conn, err := sqlDB.Conn(context.Background())
@@ -162,53 +191,107 @@ func TestGetSchema_RestoresSearchPath(t *testing.T) {
 		assert.Equal(t, before, showSearchPath(t, conn))
 	})
 
-	t.Run("pool", func(t *testing.T) {
-		const maxConns = 4
-		pool, err := sql.Open("pgx", db.GetDSN())
-		require.NoError(t, err)
-		defer pool.Close()
-		pool.SetMaxOpenConns(maxConns)
-
-		_, err = GetSchema(context.Background(), pool)
+	t.Run("cancel while waiting for a connection", func(t *testing.T) {
+		pool := newPool(t, 1)
+		held, err := pool.Conn(t.Context())
 		require.NoError(t, err)
 
-		// Hold every connection the pool may have opened so each one is checked.
-		var conns []*sql.Conn
-		for i := 0; i < maxConns; i++ {
-			conn, err := pool.Conn(context.Background())
-			require.NoError(t, err)
-			conns = append(conns, conn)
-			assert.Equal(t, defaultSearchPath, showSearchPath(t, conn))
-		}
-		for _, conn := range conns {
-			require.NoError(t, conn.Close())
-		}
-	})
-
-	t.Run("pool of one connection does not deadlock", func(t *testing.T) {
-		pool, err := sql.Open("pgx", db.GetDSN())
-		require.NoError(t, err)
-		defer pool.Close()
-		pool.SetMaxOpenConns(1)
-
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		defer cancel()
 		_, err = GetSchema(ctx, pool)
+		require.NoError(t, held.Close())
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+
+		retry, stop := context.WithTimeout(t.Context(), 5*time.Second)
+		defer stop()
+		_, err = GetSchema(retry, pool)
 		require.NoError(t, err)
 		assert.Equal(t, defaultSearchPath, showSearchPath(t, pool))
 	})
 
 	t.Run("transaction", func(t *testing.T) {
-		tx, err := sqlDB.BeginTx(context.Background(), nil)
+		tx, err := sqlDB.BeginTx(t.Context(), nil)
 		require.NoError(t, err)
 		defer tx.Rollback()
-		_, err = tx.ExecContext(context.Background(), "SET LOCAL search_path TO pg_temp, public")
+		_, err = tx.ExecContext(t.Context(), `
+			SET LOCAL search_path TO pg_temp, public;
+			CREATE TABLE public.uncommitted (z int, dropped int, a text);
+			ALTER TABLE public.uncommitted DROP COLUMN dropped;
+			CREATE SCHEMA other;
+			CREATE TABLE other.uncommitted (b boolean);
+			CREATE TABLE other.empty ();
+		`)
 		require.NoError(t, err)
 		before := showSearchPath(t, tx)
 
-		_, err = GetSchema(context.Background(), tx)
+		s, err := GetSchema(t.Context(), tx)
 		require.NoError(t, err)
-
+		columns := make(map[string][]string)
+		for _, table := range s.Tables {
+			for _, col := range table.Columns {
+				columns[table.GetName()] = append(columns[table.GetName()], col.Name)
+			}
+		}
+		require.Len(t, s.Tables, 4)
+		assert.Equal(t, []string{"z", "a"}, columns[`"public"."uncommitted"`])
+		assert.Equal(t, []string{"b"}, columns[`"other"."uncommitted"`])
 		assert.Equal(t, before, showSearchPath(t, tx))
+		_, err = tx.ExecContext(t.Context(), `INSERT INTO public.uncommitted (z) VALUES (1)`)
+		require.NoError(t, err)
+		require.NoError(t, tx.Rollback())
+	})
+
+	lockTable := func(t *testing.T) *sql.Tx {
+		t.Helper()
+		locker, err := sqlDB.BeginTx(t.Context(), nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = locker.Rollback() })
+		_, err = locker.Exec(`LOCK TABLE public.foobar IN ACCESS EXCLUSIVE MODE`)
+		require.NoError(t, err)
+		return locker
+	}
+
+	t.Run("pool after a catalog error", func(t *testing.T) {
+		lockTable(t)
+		pool := newPool(t, 1)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		_, err := pool.ExecContext(ctx, `SET lock_timeout = '100ms'; SET search_path TO pg_temp, public`)
+		require.NoError(t, err)
+		before := showSearchPath(t, pool)
+		_, err = GetSchema(ctx, pool)
+		require.ErrorContains(t, err, "55P03")
+		require.Zero(t, pool.Stats().InUse)
+		assert.Equal(t, before, showSearchPath(t, pool))
+	})
+
+	t.Run("caller transaction after a catalog error", func(t *testing.T) {
+		lockTable(t)
+		tx, err := sqlDB.BeginTx(t.Context(), nil)
+		require.NoError(t, err)
+		defer tx.Rollback()
+		_, err = tx.Exec(`SET LOCAL lock_timeout = '100ms'; SET LOCAL search_path TO pg_temp, public`)
+		require.NoError(t, err)
+		before := showSearchPath(t, tx)
+		_, err = GetSchema(t.Context(), tx)
+		require.ErrorContains(t, err, "55P03")
+		assert.Equal(t, before, showSearchPath(t, tx))
+	})
+
+	t.Run("cancel blocked read", func(t *testing.T) {
+		locker := lockTable(t)
+		pool := newPool(t, 1)
+		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		defer cancel()
+		_, err := GetSchema(ctx, pool)
+		require.Error(t, err)
+		require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+
+		require.NoError(t, locker.Rollback())
+		retry, stop := context.WithTimeout(t.Context(), 5*time.Second)
+		defer stop()
+		_, err = GetSchema(retry, pool)
+		require.NoError(t, err)
+		assert.Equal(t, defaultSearchPath, showSearchPath(t, pool))
 	})
 }

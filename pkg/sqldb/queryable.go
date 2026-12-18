@@ -5,9 +5,9 @@ import (
 	"database/sql"
 )
 
-// Queryable represents a queryable database. It is recommended to use *sql.DB or *sql.Conn.
-// In a future major version update, we will probably deprecate *sql.Conn support and only support *sql.DB.
-// Alternatively, we might only support *sql.Conn or *sql.DB.
+// Queryable represents a database, connection, or transaction.
+// For schema reads, pass the active *sql.Tx or a value implementing
+// BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error), such as *sql.DB or an idle *sql.Conn.
 type Queryable interface {
 	ExecContext(context.Context, string, ...interface{}) (sql.Result, error)
 	PrepareContext(context.Context, string) (*sql.Stmt, error)

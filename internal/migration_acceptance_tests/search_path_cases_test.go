@@ -6,9 +6,7 @@ import (
 	"github.com/stripe/pg-schema-diff/pkg/diff"
 )
 
-// The default search_path is "$user", public, so a schema named after the migration role is searched before public.
-// If generated SQL leaves out the schema of a function in public, it can resolve to a same-named function in that
-// schema and run it with the migration role's privileges. The acceptance tests connect as "postgres".
+// The test role's default search_path resolves postgres.gen_id before public.gen_id.
 const shadowSchemaDDL = `
     CREATE SCHEMA postgres;
     CREATE FUNCTION postgres.gen_id() RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$
@@ -20,7 +18,6 @@ const shadowSchemaDDL = `
 
 var searchPathAcceptanceTestCases = []acceptanceTestCase{
 	{
-		// Adding a column evaluates its default, so the migration fails if it resolves to the shadowing function.
 		name: "Column default function is not shadowed by a schema named after the migration role",
 		oldSchemaDDL: []string{
 			`
@@ -44,12 +41,11 @@ var searchPathAcceptanceTestCases = []acceptanceTestCase{
 			shadowSchemaDDL,
 		},
 		expectedPlanDDL: []string{
-			`ALTER TABLE "public"."foobar" ADD COLUMN "id" integer DEFAULT public.gen_id()`,
+			"ALTER TABLE \"public\".\"foobar\" ADD COLUMN \"id\" integer DEFAULT public.gen_id()",
 		},
 	},
 	{
-		// Creating a view doesn't evaluate the function, so the final schema comparison catches a view bound to the
-		// shadowing function.
+		// The schema comparison checks the binding without executing the view.
 		name: "View function is not shadowed by a schema named after the migration role",
 		oldSchemaDDL: []string{
 			`
@@ -102,7 +98,7 @@ var searchPathAcceptanceTestCases = []acceptanceTestCase{
 			shadowSchemaDDL,
 		},
 		expectedPlanDDL: []string{
-			`ALTER TABLE "public"."foobar" ALTER COLUMN "id" SET DEFAULT public.gen_other_id()`,
+			"ALTER TABLE \"public\".\"foobar\" ALTER COLUMN \"id\" SET DEFAULT public.gen_other_id()",
 		},
 	},
 }
