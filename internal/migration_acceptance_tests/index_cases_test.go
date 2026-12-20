@@ -563,6 +563,80 @@ var indexAcceptanceTestCases = []acceptanceTestCase{
 		},
 	},
 	{
+		name: "Change an index whose old column is dropped (rename via drop and add)",
+		oldSchemaDDL: []string{
+			`
+            CREATE TABLE foobar(
+                id INT PRIMARY KEY,
+                is_current BOOLEAN NOT NULL DEFAULT false
+            );
+            CREATE UNIQUE INDEX some_idx ON foobar(id) WHERE is_current;
+			`,
+		},
+		newSchemaDDL: []string{
+			`
+            CREATE TABLE foobar(
+                id INT PRIMARY KEY,
+                is_live BOOLEAN NOT NULL DEFAULT false
+            );
+            CREATE UNIQUE INDEX some_idx ON foobar(id) WHERE is_live;
+			`,
+		},
+		expectedHazardTypes: []diff.MigrationHazardType{
+			diff.MigrationHazardTypeDeletesData,
+			diff.MigrationHazardTypeIndexBuild,
+			diff.MigrationHazardTypeIndexDropped,
+		},
+	},
+	{
+		name: "Delete a partial index and the column in its predicate",
+		oldSchemaDDL: []string{
+			`
+            CREATE TABLE foobar(
+                id INT PRIMARY KEY,
+                foo TEXT,
+                is_current BOOLEAN NOT NULL DEFAULT false
+            );
+            CREATE INDEX some_idx ON foobar(foo) WHERE is_current;
+			`,
+		},
+		newSchemaDDL: []string{
+			`
+            CREATE TABLE foobar(
+                id INT PRIMARY KEY,
+                foo TEXT
+            );
+			`,
+		},
+		expectedHazardTypes: []diff.MigrationHazardType{
+			diff.MigrationHazardTypeDeletesData,
+			diff.MigrationHazardTypeIndexDropped,
+		},
+	},
+	{
+		name: "Delete an expression index and the column in its expression",
+		oldSchemaDDL: []string{
+			`
+            CREATE TABLE foobar(
+                id INT PRIMARY KEY,
+                foo TEXT
+            );
+            CREATE INDEX some_idx ON foobar(LOWER(foo));
+			`,
+		},
+		newSchemaDDL: []string{
+			`
+            CREATE TABLE foobar(
+                id INT PRIMARY KEY
+            );
+			`,
+		},
+		expectedHazardTypes: []diff.MigrationHazardType{
+			diff.MigrationHazardTypeDeletesData,
+			diff.MigrationHazardTypeIndexDropped,
+		},
+	},
+	{
 		name: "Change indexes (conflicting schemas)",
 		oldSchemaDDL: []string{
 			`

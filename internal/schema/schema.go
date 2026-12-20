@@ -357,9 +357,13 @@ type (
 		OwningRelName SchemaQualifiedName
 		// OwningRelKind is the relkind of the owning relation.
 		OwningRelKind RelKind
-		Columns       []string
-		IsInvalid     bool
-		IsUnique      bool
+		// Columns are the index's key (and INCLUDE) columns, in order.
+		Columns []string
+		// ExprColumns are the other columns the index depends on: those referenced only by an index
+		// expression or by the predicate of a partial index. Sorted; nil when there are none.
+		ExprColumns []string
+		IsInvalid   bool
+		IsUnique    bool
 
 		Constraint *IndexConstraint
 
@@ -1184,6 +1188,7 @@ func (s *schemaFetcher) buildIndex(rawIndex queries.GetIndexesRow) Index {
 		OwningRelKind:   RelKind(rawIndex.OwningTableRelkind),
 		Name:            rawIndex.IndexName,
 		Columns:         rawIndex.ColumnNames,
+		ExprColumns:     rawIndex.ExprColumnNames,
 		GetIndexDefStmt: GetIndexDefStatement(rawIndex.DefStmt),
 		IsInvalid:       !rawIndex.IndexIsValid,
 		IsUnique:        rawIndex.IndexIsUnique,

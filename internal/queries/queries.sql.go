@@ -488,6 +488,24 @@ SELECT
             pg_catalog.pg_attribute AS att
             ON att.attrelid = table_c.oid AND indkey_ord.attnum = att.attnum
     )::TEXT [] AS column_names,
+    (
+        SELECT
+            ARRAY_AGG(
+                DISTINCT att.attname
+                ORDER BY att.attname
+            )
+        FROM pg_catalog.pg_depend AS dep
+        INNER JOIN
+            pg_catalog.pg_attribute AS att
+            ON dep.refobjid = att.attrelid AND dep.refobjsubid = att.attnum
+        WHERE
+            dep.classid = 'pg_class'::REGCLASS
+            AND dep.objid = c.oid
+            AND dep.refclassid = 'pg_class'::REGCLASS
+            AND dep.refobjid = table_c.oid
+            AND dep.refobjsubid > 0
+            AND dep.refobjsubid != ALL(i.indkey::INT2 [])
+    )::TEXT [] AS expr_column_names,
     COALESCE(con.conislocal, false) AS constraint_is_local
 FROM pg_catalog.pg_class AS c
 INNER JOIN pg_catalog.pg_index AS i ON (c.oid = i.indexrelid)
@@ -538,6 +556,7 @@ type GetIndexesRow struct {
 	ParentIndexName       string
 	ParentIndexSchemaName string
 	ColumnNames           []string
+	ExprColumnNames       []string
 	ConstraintIsLocal     bool
 }
 
@@ -566,6 +585,7 @@ func (q *Queries) GetIndexes(ctx context.Context) ([]GetIndexesRow, error) {
 			&i.ParentIndexName,
 			&i.ParentIndexSchemaName,
 			pq.Array(&i.ColumnNames),
+			pq.Array(&i.ExprColumnNames),
 			&i.ConstraintIsLocal,
 		); err != nil {
 			return nil, err
