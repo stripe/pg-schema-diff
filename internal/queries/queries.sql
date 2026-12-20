@@ -666,3 +666,43 @@ LEFT JOIN pg_catalog.pg_roles AS grantee_role
 -- Exclude privileges granted to the table owner (these are implicit)
 WHERE pa.grantee_oid != pa.owner_oid OR pa.grantee_oid = 0
 ORDER BY pa.table_schema_name, pa.table_name, grantee, pa.privilege_type;
+
+-- name: GetTextSearchConfigs :many
+SELECT
+    cfg.cfgname::TEXT AS config_name,
+    cfg_namespace.nspname::TEXT AS config_schema_name,
+    prs.prsname::TEXT AS parser_name,
+    prs_namespace.nspname::TEXT AS parser_schema_name,
+    COALESCE(tok.alias, '')::TEXT AS token_type,
+    COALESCE(dict.dictname, '')::TEXT AS dictionary_name,
+    COALESCE(dict_namespace.nspname, '')::TEXT AS dictionary_schema_name
+FROM pg_catalog.pg_ts_config AS cfg
+INNER JOIN
+    pg_catalog.pg_namespace AS cfg_namespace
+    ON cfg.cfgnamespace = cfg_namespace.oid
+INNER JOIN pg_catalog.pg_ts_parser AS prs ON cfg.cfgparser = prs.oid
+INNER JOIN
+    pg_catalog.pg_namespace AS prs_namespace
+    ON prs.prsnamespace = prs_namespace.oid
+LEFT JOIN pg_catalog.pg_ts_config_map AS map ON cfg.oid = map.mapcfg
+LEFT JOIN
+    LATERAL pg_catalog.ts_token_type(cfg.cfgparser) AS tok
+    ON map.maptokentype = tok.tokid
+LEFT JOIN pg_catalog.pg_ts_dict AS dict ON map.mapdict = dict.oid
+LEFT JOIN
+    pg_catalog.pg_namespace AS dict_namespace
+    ON dict.dictnamespace = dict_namespace.oid
+WHERE
+    cfg_namespace.nspname NOT IN ('pg_catalog', 'information_schema')
+    AND cfg_namespace.nspname !~ '^pg_toast'
+    AND cfg_namespace.nspname !~ '^pg_temp'
+    -- Exclude text search configurations belonging to extensions
+    AND NOT EXISTS (
+        SELECT ext_depend.objid
+        FROM pg_catalog.pg_depend AS ext_depend
+        WHERE
+            ext_depend.classid = 'pg_ts_config'::REGCLASS
+            AND ext_depend.objid = cfg.oid
+            AND ext_depend.deptype = 'e'
+    )
+ORDER BY cfg_namespace.nspname, cfg.cfgname, tok.alias, map.mapseqno;
