@@ -432,6 +432,53 @@ WHERE
     );
 
 
+-- name: GetCompositeTypes :many
+SELECT
+    pg_type.typname::TEXT AS type_name,
+    type_namespace.nspname::TEXT AS type_schema_name,
+    COALESCE(att.attname, '')::TEXT AS attribute_name,
+    COALESCE(
+        pg_catalog.format_type(att.atttypid, att.atttypmod), ''
+    )::TEXT AS attribute_type,
+    COALESCE(coll.collname, '')::TEXT AS collation_name,
+    COALESCE(collation_namespace.nspname, '')::TEXT AS collation_schema_name
+FROM pg_catalog.pg_type AS pg_type
+INNER JOIN
+    pg_catalog.pg_namespace AS type_namespace
+    ON pg_type.typnamespace = type_namespace.oid
+INNER JOIN
+    pg_catalog.pg_class AS type_class
+    ON pg_type.typrelid = type_class.oid
+LEFT JOIN
+    pg_catalog.pg_attribute AS att
+    ON (
+        type_class.oid = att.attrelid
+        AND att.attnum > 0
+        AND NOT att.attisdropped
+    )
+LEFT JOIN pg_catalog.pg_collation AS coll ON att.attcollation = coll.oid
+LEFT JOIN
+    pg_catalog.pg_namespace AS collation_namespace
+    ON coll.collnamespace = collation_namespace.oid
+WHERE
+    pg_type.typtype = 'c'
+    -- Exclude the row types of tables, views and other relations
+    AND type_class.relkind = 'c'
+    AND type_namespace.nspname NOT IN ('pg_catalog', 'information_schema')
+    AND type_namespace.nspname !~ '^pg_toast'
+    AND type_namespace.nspname !~ '^pg_temp'
+    -- Exclude composite types belonging to extensions
+    AND NOT EXISTS (
+        SELECT ext_depend.objid
+        FROM pg_catalog.pg_depend AS ext_depend
+        WHERE
+            ext_depend.classid = 'pg_type'::REGCLASS
+            AND ext_depend.objid = pg_type.oid
+            AND ext_depend.deptype = 'e'
+    )
+ORDER BY type_namespace.nspname, pg_type.typname, att.attnum;
+
+
 -- name: GetPolicies :many
 WITH roles AS (
     SELECT
