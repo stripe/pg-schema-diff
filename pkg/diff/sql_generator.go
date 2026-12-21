@@ -6,6 +6,7 @@ import (
 	"io"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1506,7 +1507,7 @@ func (csg *columnSQLVertexGenerator) generateTypeTransformationStatement(
 		collationModifier = fmt.Sprintf("COLLATE %s ", newTypeCollation.GetFQEscapedName())
 	}
 
-	return Statement{
+	stmt := Statement{
 		DDL: fmt.Sprintf("%s SET DATA TYPE %s %susing %s::%s",
 			csg.alterColumnPrefix(col),
 			newType,
@@ -1525,6 +1526,55 @@ func (csg *columnSQLVertexGenerator) generateTypeTransformationStatement(
 				"contents are not changing.",
 		}},
 	}
+	if canLosePrecision(oldType, newType) {
+		stmt.Hazards = append(stmt.Hazards, MigrationHazard{
+			Type:    MigrationHazardTypeDeletesData,
+			Message: fmt.Sprintf("Casting from %s to %s can silently round or truncate existing values.", oldType, newType),
+		})
+	}
+	return stmt
+}
+
+var (
+	numericTypeRegex   = regexp.MustCompile(`^numeric\([0-9]+,(-?[0-9]+)\)$`)
+	timestampTypeRegex = regexp.MustCompile(`^timestamp(?:\(([0-6])\))? (with|without) time zone$`)
+	varcharTypeRegex   = regexp.MustCompile(`^character varying\(([0-9]+)\)$`)
+)
+
+// canLosePrecision checks canonical format_type output for casts that can
+// silently discard information. Narrowing an integer or just the integer
+// part of a numeric instead raises an error when a value is out of range.
+func canLosePrecision(oldType, newType string) bool {
+	if oldType == "double precision" && newType == "real" {
+		return true
+	}
+	if next := numericTypeRegex.FindStringSubmatch(newType); next != nil {
+		return oldType == "numeric" || decreasesModifier(numericTypeRegex.FindStringSubmatch(oldType), next)
+	}
+	if next := varcharTypeRegex.FindStringSubmatch(newType); next != nil {
+		return oldType == "text" || oldType == "character varying" || decreasesModifier(varcharTypeRegex.FindStringSubmatch(oldType), next)
+	}
+	if next := timestampTypeRegex.FindStringSubmatch(newType); next != nil && next[1] != "" {
+		prev := timestampTypeRegex.FindStringSubmatch(oldType)
+		if prev == nil || prev[2] != next[2] {
+			return false
+		}
+		// An unspecified timestamp precision preserves all six fractional digits.
+		if prev[1] == "" {
+			return next[1] != "6"
+		}
+		return decreasesModifier(prev, next)
+	}
+	return false
+}
+
+func decreasesModifier(prev, next []string) bool {
+	if prev == nil {
+		return false
+	}
+	oldValue, oldErr := strconv.Atoi(prev[1])
+	newValue, newErr := strconv.Atoi(next[1])
+	return oldErr == nil && newErr == nil && newValue < oldValue
 }
 
 func (csg *columnSQLVertexGenerator) buildUpdateIdentityStatements(old, new schema.Column) ([]Statement, error) {
