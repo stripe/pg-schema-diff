@@ -241,6 +241,32 @@ func TestGetSchema_RestoresSearchPath(t *testing.T) {
 		require.NoError(t, tx.Rollback())
 	})
 
+	t.Run("connection inside a manual transaction", func(t *testing.T) {
+		conn, err := sqlDB.Conn(t.Context())
+		require.NoError(t, err)
+		defer conn.Close()
+		_, err = conn.ExecContext(t.Context(), `BEGIN`)
+		require.NoError(t, err)
+		defer func() { _, _ = conn.ExecContext(context.Background(), `ROLLBACK`) }()
+		_, err = conn.ExecContext(t.Context(), `
+			SET LOCAL search_path TO pg_temp, public;
+			CREATE TABLE public.uncommitted (z int);
+		`)
+		require.NoError(t, err)
+		before := showSearchPath(t, conn)
+
+		s, err := GetSchema(t.Context(), conn)
+		require.NoError(t, err)
+		var tableNames []string
+		for _, table := range s.Tables {
+			tableNames = append(tableNames, table.GetName())
+		}
+		assert.Contains(t, tableNames, `"public"."uncommitted"`)
+		assert.Equal(t, before, showSearchPath(t, conn))
+		_, err = conn.ExecContext(t.Context(), `INSERT INTO public.uncommitted (z) VALUES (1)`)
+		require.NoError(t, err)
+	})
+
 	lockTable := func(t *testing.T) *sql.Tx {
 		t.Helper()
 		locker, err := sqlDB.BeginTx(t.Context(), nil)

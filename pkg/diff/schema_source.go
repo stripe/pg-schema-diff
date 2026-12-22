@@ -131,7 +131,7 @@ type dbSchemaSource struct {
 	queryable sqldb.Queryable
 }
 
-// DBSchemaSource reads a schema from a *sql.DB, idle *sql.Conn, *sql.Tx, or a wrapper
+// DBSchemaSource reads a schema from a *sql.DB, *sql.Conn, *sql.Tx, or a wrapper
 // exposing BeginTx as described by [sqldb.Queryable].
 func DBSchemaSource(queryable sqldb.Queryable) SchemaSource {
 	return &dbSchemaSource{queryable: queryable}

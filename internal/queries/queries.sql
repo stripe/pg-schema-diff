@@ -200,7 +200,7 @@ WHERE
 
 -- name: GetCheckConstraints :many
 SELECT
-    pg_constraint.oid,
+    pg_constraint.oid::BIGINT AS oid,
     pg_constraint.conname::TEXT AS constraint_name,
     (
         SELECT ARRAY_AGG(a.attname)
@@ -260,7 +260,7 @@ WHERE
 
 -- name: GetProcs :many
 SELECT
-    pg_proc.oid,
+    pg_proc.oid::BIGINT AS oid,
     pg_proc.proname::TEXT AS func_name,
     proc_namespace.nspname::TEXT AS func_schema_name,
     proc_lang.lanname::TEXT AS func_lang,
@@ -292,6 +292,7 @@ WHERE
 
 -- name: GetDependsOnFunctions :many
 SELECT
+    depend.objid::BIGINT AS object_id,
     pg_proc.proname::TEXT AS func_name,
     proc_namespace.nspname::TEXT AS func_schema_name,
     pg_catalog.pg_get_function_identity_arguments(
@@ -307,7 +308,7 @@ INNER JOIN
     ON pg_proc.pronamespace = proc_namespace.oid
 WHERE
     depend.classid = sqlc.arg(system_catalog)::REGCLASS
-    AND depend.objid = sqlc.arg(object_id)
+    AND depend.objid = ANY(sqlc.arg(object_ids)::BIGINT []::OID [])
     AND depend.deptype = 'n';
 
 -- name: GetTriggers :many

@@ -6,8 +6,8 @@ import (
 )
 
 // Queryable represents a database, connection, or transaction.
-// For schema reads, pass the active *sql.Tx or a value implementing
-// BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error), such as *sql.DB or an idle *sql.Conn.
+// For schema reads, pass a *sql.Tx or a value implementing
+// BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error), such as *sql.DB or *sql.Conn.
 type Queryable interface {
 	ExecContext(context.Context, string, ...interface{}) (sql.Result, error)
 	PrepareContext(context.Context, string) (*sql.Stmt, error)

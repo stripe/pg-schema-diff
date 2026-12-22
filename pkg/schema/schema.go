@@ -16,7 +16,7 @@ var (
 )
 
 // GetSchemaHash returns the schema hash for comparison with a migration plan.
-// Pass a *sql.DB, idle *sql.Conn, *sql.Tx, or a wrapper exposing BeginTx as described by [sqldb.Queryable].
+// Pass a *sql.DB, *sql.Conn, *sql.Tx, or a wrapper exposing BeginTx as described by [sqldb.Queryable].
 func GetSchemaHash(ctx context.Context, queryable sqldb.Queryable, opts ...GetSchemaOpt) (string, error) {
 	schema, err := internalschema.GetSchema(ctx, queryable, opts...)
 	if err != nil {

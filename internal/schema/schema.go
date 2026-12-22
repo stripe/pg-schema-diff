@@ -576,7 +576,8 @@ type getSchemaOptions struct {
 	excludeSchemas []string
 }
 
-// GetSchema reads the catalog in a read-only transaction or a savepoint on a caller's *sql.Tx.
+// GetSchema reads the catalog in a read-only transaction, or in a savepoint when the caller's
+// *sql.Tx or *sql.Conn already has a transaction open.
 func GetSchema(ctx context.Context, db queries.DBTX, opts ...GetSchemaOpt) (result Schema, err error) {
 	options := getSchemaOptions{}
 	for _, opt := range opts {
@@ -588,7 +589,7 @@ func GetSchema(ctx context.Context, db queries.DBTX, opts ...GetSchemaOpt) (resu
 		return Schema{}, fmt.Errorf("building name filter: %w", err)
 	}
 
-	tx, rollback, err := beginSchemaRead(ctx, db)
+	session, rollback, err := beginSchemaRead(ctx, db)
 	if err != nil {
 		return Schema{}, err
 	}
@@ -600,10 +601,10 @@ func GetSchema(ctx context.Context, db queries.DBTX, opts ...GetSchemaOpt) (resu
 	}()
 
 	// PostgreSQL omits schema qualifiers for objects visible on the search path.
-	if _, err := tx.ExecContext(ctx, `SET LOCAL search_path = ''`); err != nil {
+	if _, err := session.ExecContext(ctx, `SET LOCAL search_path = ''`); err != nil {
 		return Schema{}, fmt.Errorf("setting search_path for schema read: %w", err)
 	}
-	fetcher := schemaFetcher{q: queries.New(tx), nameFilter: nameFilter}
+	fetcher := schemaFetcher{q: queries.New(session), nameFilter: nameFilter}
 	return fetcher.getSchema(ctx)
 }
 
@@ -611,31 +612,69 @@ type transactionStarter interface {
 	BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
 }
 
-func beginSchemaRead(ctx context.Context, db queries.DBTX) (*sql.Tx, func() error, error) {
-	switch db := db.(type) {
+// beginSchemaRead returns a single session on which SET LOCAL and the catalog reads share a transaction.
+func beginSchemaRead(ctx context.Context, db queries.DBTX) (queries.DBTX, func() error, error) {
+	switch starter := db.(type) {
 	case *sql.Tx:
-		if _, err := db.ExecContext(ctx, `SAVEPOINT pgsd_schema_read`); err != nil {
-			return nil, nil, fmt.Errorf("creating schema read savepoint: %w", err)
-		}
-		return db, func() error {
-			// ROLLBACK TO undoes SET LOCAL and recovers from failed catalog queries.
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			defer cancel()
-			if _, err := db.ExecContext(cleanupCtx, `ROLLBACK TO SAVEPOINT pgsd_schema_read`); err != nil {
-				return err
-			}
-			_, err := db.ExecContext(cleanupCtx, `RELEASE SAVEPOINT pgsd_schema_read`)
-			return err
-		}, nil
+		return beginSavepoint(ctx, db)
+	case *sql.DB:
+		return beginReadOnlyTx(ctx, starter)
 	case transactionStarter:
-		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		// BEGIN inside an open transaction only warns, and the cleanup ROLLBACK would end the caller's transaction.
+		inTransaction, err := hasOpenTransaction(ctx, db)
 		if err != nil {
-			return nil, nil, fmt.Errorf("starting schema read: %w", err)
+			return nil, nil, fmt.Errorf("checking for an open transaction: %w", err)
 		}
-		return tx, tx.Rollback, nil
+		if inTransaction {
+			return beginSavepoint(ctx, db)
+		}
+		return beginReadOnlyTx(ctx, starter)
 	default:
 		return nil, nil, fmt.Errorf("cannot read schema from %T: pass *sql.DB, *sql.Conn, *sql.Tx or a wrapper exposing BeginTx", db)
 	}
+}
+
+// hasOpenTransaction relies on a transaction-local setting outliving its statement only inside a transaction block.
+func hasOpenTransaction(ctx context.Context, db queries.DBTX) (bool, error) {
+	const probe = "pg_schema_diff.open_transaction_probe"
+	if _, err := db.ExecContext(ctx, `SELECT pg_catalog.set_config($1, 'on', true)`, probe); err != nil {
+		return false, err
+	}
+	var value sql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT pg_catalog.current_setting($1, true)`, probe).Scan(&value); err != nil {
+		return false, err
+	}
+	return value.String == "on", nil
+}
+
+func beginSavepoint(ctx context.Context, db queries.DBTX) (queries.DBTX, func() error, error) {
+	if _, err := db.ExecContext(ctx, `SAVEPOINT pgsd_schema_read`); err != nil {
+		return nil, nil, fmt.Errorf("creating schema read savepoint: %w", err)
+	}
+	return db, func() error {
+		// ROLLBACK TO undoes SET LOCAL and recovers from failed catalog queries.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if _, err := db.ExecContext(cleanupCtx, `ROLLBACK TO SAVEPOINT pgsd_schema_read`); err != nil {
+			return err
+		}
+		_, err := db.ExecContext(cleanupCtx, `RELEASE SAVEPOINT pgsd_schema_read`)
+		return err
+	}, nil
+}
+
+func beginReadOnlyTx(ctx context.Context, db transactionStarter) (queries.DBTX, func() error, error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, nil, fmt.Errorf("starting schema read: %w", err)
+	}
+	return tx, func() error {
+		// database/sql rolls the transaction back itself when ctx is cancelled.
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			return err
+		}
+		return nil
+	}, nil
 }
 
 func buildNameFilter(options getSchemaOptions) (nameFilter, error) {
@@ -1011,14 +1050,19 @@ func (s *schemaFetcher) fetchCheckCons(ctx context.Context) ([]checkConstraintAn
 		return nil, fmt.Errorf("GetCheckConstraints: %w", err)
 	}
 
+	ccOIDs := make([]int64, len(rawCheckCons))
+	for i, rawCC := range rawCheckCons {
+		ccOIDs[i] = rawCC.Oid
+	}
+	dependsOnFunctionsByCC, err := s.fetchDependsOnFunctions(ctx, "pg_constraint", ccOIDs)
+	if err != nil {
+		return nil, fmt.Errorf("fetching check constraint function dependencies: %w", err)
+	}
+
 	ccs := make([]checkConstraintAndTable, 0, len(rawCheckCons))
 	for _, rawCC := range rawCheckCons {
-		cc, err := s.buildCheckConstraint(ctx, rawCC)
-		if err != nil {
-			return nil, fmt.Errorf("building check constraint: %w", err)
-		}
 		ccs = append(ccs, checkConstraintAndTable{
-			checkConstraint: cc,
+			checkConstraint: buildCheckConstraint(rawCC, dependsOnFunctionsByCC[rawCC.Oid]),
 			table:           buildNameFromUnescaped(rawCC.TableName, rawCC.TableSchemaName),
 		})
 	}
@@ -1037,11 +1081,7 @@ func (s *schemaFetcher) fetchCheckCons(ctx context.Context) ([]checkConstraintAn
 	return ccs, nil
 }
 
-func (s *schemaFetcher) buildCheckConstraint(ctx context.Context, cc queries.GetCheckConstraintsRow) (CheckConstraint, error) {
-	dependsOnFunctions, err := s.fetchDependsOnFunctions(ctx, "pg_constraint", cc.Oid)
-	if err != nil {
-		return CheckConstraint{}, fmt.Errorf("fetchDependsOnFunctions(%s): %w", cc.Oid, err)
-	}
+func buildCheckConstraint(cc queries.GetCheckConstraintsRow, dependsOnFunctions []SchemaQualifiedName) CheckConstraint {
 	return CheckConstraint{
 		Name:               cc.ConstraintName,
 		KeyColumns:         cc.ColumnNames,
@@ -1049,7 +1089,7 @@ func (s *schemaFetcher) buildCheckConstraint(ctx context.Context, cc queries.Get
 		IsValid:            cc.IsValid,
 		IsInheritable:      !cc.IsNotInheritable,
 		DependsOnFunctions: dependsOnFunctions,
-	}, nil
+	}
 }
 
 // fetchIndexes fetches the indexes. We fetch all the indexes at once to minimize the number of queries.
@@ -1203,13 +1243,18 @@ func (s *schemaFetcher) fetchFunctions(ctx context.Context) ([]Function, error) 
 		return nil, fmt.Errorf("GetProcs: %w", err)
 	}
 
+	functionOIDs := make([]int64, len(rawFunctions))
+	for i, rawFunction := range rawFunctions {
+		functionOIDs[i] = rawFunction.Oid
+	}
+	dependsOnFunctionsByFunction, err := s.fetchDependsOnFunctions(ctx, "pg_proc", functionOIDs)
+	if err != nil {
+		return nil, fmt.Errorf("fetching function dependencies: %w", err)
+	}
+
 	functions := make([]Function, 0, len(rawFunctions))
 	for _, rawFunction := range rawFunctions {
-		function, err := s.buildFunction(ctx, rawFunction)
-		if err != nil {
-			return nil, fmt.Errorf("building function: %w", err)
-		}
-		functions = append(functions, function)
+		functions = append(functions, buildFunction(rawFunction, dependsOnFunctionsByFunction[rawFunction.Oid]))
 	}
 
 	functions = filterSliceByName(
@@ -1223,35 +1268,33 @@ func (s *schemaFetcher) fetchFunctions(ctx context.Context) ([]Function, error) 
 	return functions, nil
 }
 
-func (s *schemaFetcher) buildFunction(ctx context.Context, rawFunction queries.GetProcsRow) (Function, error) {
-	dependsOnFunctions, err := s.fetchDependsOnFunctions(ctx, "pg_proc", rawFunction.Oid)
-	if err != nil {
-		return Function{}, fmt.Errorf("fetchDependsOnFunctions(%s): %w", rawFunction.Oid, err)
-	}
-
+func buildFunction(rawFunction queries.GetProcsRow, dependsOnFunctions []SchemaQualifiedName) Function {
 	return Function{
 		SchemaQualifiedName: buildProcName(rawFunction.FuncName, rawFunction.FuncIdentityArguments, rawFunction.FuncSchemaName),
 		FunctionDef:         rawFunction.FuncDef,
 		Language:            rawFunction.FuncLang,
 		DependsOnFunctions:  dependsOnFunctions,
-	}, nil
+	}
 }
 
-func (s *schemaFetcher) fetchDependsOnFunctions(ctx context.Context, systemCatalog string, oid any) ([]SchemaQualifiedName, error) {
-	dependsOnFunctions, err := s.q.GetDependsOnFunctions(ctx, queries.GetDependsOnFunctionsParams{
+// fetchDependsOnFunctions returns the functions each object in systemCatalog depends on, keyed by object OID.
+func (s *schemaFetcher) fetchDependsOnFunctions(ctx context.Context, systemCatalog string, oids []int64) (map[int64][]SchemaQualifiedName, error) {
+	if len(oids) == 0 {
+		return nil, nil
+	}
+	rawDependencies, err := s.q.GetDependsOnFunctions(ctx, queries.GetDependsOnFunctionsParams{
 		SystemCatalog: systemCatalog,
-		ObjectID:      oid,
+		ObjectIds:     oids,
 	})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("GetDependsOnFunctions(%s): %w", systemCatalog, err)
 	}
 
-	var functionNames []SchemaQualifiedName
-	for _, rawFunction := range dependsOnFunctions {
-		functionNames = append(functionNames, buildProcName(rawFunction.FuncName, rawFunction.FuncIdentityArguments, rawFunction.FuncSchemaName))
+	functionsByObject := make(map[int64][]SchemaQualifiedName)
+	for _, dep := range rawDependencies {
+		functionsByObject[dep.ObjectID] = append(functionsByObject[dep.ObjectID], buildProcName(dep.FuncName, dep.FuncIdentityArguments, dep.FuncSchemaName))
 	}
-
-	return functionNames, nil
+	return functionsByObject, nil
 }
 
 func (s *schemaFetcher) fetchProcedures(ctx context.Context) ([]Procedure, error) {
