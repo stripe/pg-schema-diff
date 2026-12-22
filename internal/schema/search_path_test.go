@@ -105,15 +105,16 @@ func TestGetSchema_IntrospectionIgnoresUserFunctions(t *testing.T) {
 		require.NoError(t, err, stmt)
 	}
 
-	// Verify the decoys are reachable on the default path.
+	// Verify the decoys win over the built-ins for unqualified calls on the default path.
 	ctx := context.Background()
-	unpinnedQueries := queries.New(sqlDB)
-	_, err = unpinnedQueries.GetSequences(ctx)
-	require.ErrorContains(t, err, "decoy called")
-	_, err = unpinnedQueries.GetViews(ctx)
-	require.ErrorContains(t, err, "decoy called")
-	_, err = unpinnedQueries.GetIndexes(ctx)
-	require.ErrorContains(t, err, "decoy called")
+	for _, call := range []string{
+		`SELECT format_type(0::oid, null)`,
+		`SELECT jsonb_build_object('schema', 'a'::name, 'name', 'b'::name, 'columns', '{}'::text[])`,
+		`SELECT unnest('1 2'::int2vector)`,
+	} {
+		_, err = sqlDB.ExecContext(ctx, call)
+		require.ErrorContains(t, err, "decoy called", call)
+	}
 
 	_, err = GetSchema(ctx, sqlDB)
 	require.NoError(t, err)
