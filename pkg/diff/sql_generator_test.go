@@ -81,3 +81,33 @@ func TestBuildColumnDefinition(t *testing.T) {
 		})
 	}
 }
+
+func TestCanLosePrecision(t *testing.T) {
+	for _, tc := range []struct {
+		from, to string
+		want     bool
+	}{
+		{"numeric(10,2)", "numeric(10,0)", true},
+		{"numeric(10,0)", "numeric(10,-2)", true},
+		{"numeric", "numeric(10,2)", true},
+		{"numeric(10,2)", "numeric(8,2)", false},
+		{"numeric(10,2)", "numeric(12,4)", false},
+		{"numeric(10,2)", "numeric", false},
+		{"timestamp without time zone", "timestamp(0) without time zone", true},
+		{"timestamp(5) with time zone", "timestamp(3) with time zone", true},
+		{"timestamp with time zone", "timestamp(6) with time zone", false},
+		{"timestamp(0) without time zone", "timestamp without time zone", false},
+		{"double precision", "real", true},
+		{"real", "double precision", false},
+		{"text", "character varying(5)", true},
+		{"character varying", "character varying(5)", true},
+		{"character varying(10)", "character varying(9)", true},
+		{"character varying(9)", "character varying(10)", false},
+		{"bigint", "integer", false},
+		{"public.amount", "numeric(10,0)", false},
+	} {
+		t.Run(tc.from+" to "+tc.to, func(t *testing.T) {
+			assert.Equal(t, tc.want, canLosePrecision(tc.from, tc.to))
+		})
+	}
+}

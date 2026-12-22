@@ -8,6 +8,20 @@ import (
 
 var columnAcceptanceTestCases = []acceptanceTestCase{
 	{
+		name: "Reduce numeric scale",
+		oldSchemaDDL: []string{
+			"CREATE TABLE invoice (amount numeric(10,2));",
+		},
+		newSchemaDDL: []string{
+			"CREATE TABLE invoice (amount numeric(10,0));",
+		},
+		expectedHazardTypes: []diff.MigrationHazardType{
+			diff.MigrationHazardTypeAcquiresAccessExclusiveLock,
+			diff.MigrationHazardTypeImpactsDatabasePerformance,
+			diff.MigrationHazardTypeDeletesData,
+		},
+	},
+	{
 		name: "No-op",
 		oldSchemaDDL: []string{
 			`
