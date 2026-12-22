@@ -17,7 +17,7 @@ WHERE
 
 -- name: GetTables :many
 SELECT
-    c.oid,
+    c.oid::BIGINT AS table_oid,
     c.relname::TEXT AS table_name,
     table_namespace.nspname::TEXT AS table_schema_name,
     c.relreplident::TEXT AS replica_identity,
@@ -62,7 +62,7 @@ WHERE
             AND depend.deptype = 'e'
     );
 
--- name: GetColumnsForTable :many
+-- name: GetColumnsForTables :many
 WITH identity_col_seq AS (
     SELECT
         depend.refobjid AS owner_relid,
@@ -88,6 +88,7 @@ WITH identity_col_seq AS (
 )
 
 SELECT
+    a.attrelid::BIGINT AS table_oid,
     a.attname::TEXT AS column_name,
     a.attnotnull AS is_not_null,
     a.atthasmissing AS has_missing_val_optimization,
@@ -130,10 +131,10 @@ LEFT JOIN
         a.attrelid = identity_col_seq.owner_relid
         AND a.attnum = identity_col_seq.owner_attnum
 WHERE
-    a.attrelid = $1
+    a.attrelid = ANY(sqlc.arg(table_oids)::BIGINT []::OID [])
     AND a.attnum > 0
     AND NOT a.attisdropped
-ORDER BY a.attnum;
+ORDER BY a.attrelid, a.attnum;
 
 -- name: GetIndexes :many
 SELECT
@@ -199,7 +200,7 @@ WHERE
 
 -- name: GetCheckConstraints :many
 SELECT
-    pg_constraint.oid,
+    pg_constraint.oid::BIGINT AS oid,
     pg_constraint.conname::TEXT AS constraint_name,
     (
         SELECT ARRAY_AGG(a.attname)
@@ -259,7 +260,7 @@ WHERE
 
 -- name: GetProcs :many
 SELECT
-    pg_proc.oid,
+    pg_proc.oid::BIGINT AS oid,
     pg_proc.proname::TEXT AS func_name,
     proc_namespace.nspname::TEXT AS func_schema_name,
     proc_lang.lanname::TEXT AS func_lang,
@@ -291,6 +292,7 @@ WHERE
 
 -- name: GetDependsOnFunctions :many
 SELECT
+    depend.objid::BIGINT AS object_id,
     pg_proc.proname::TEXT AS func_name,
     proc_namespace.nspname::TEXT AS func_schema_name,
     pg_catalog.pg_get_function_identity_arguments(
@@ -306,7 +308,7 @@ INNER JOIN
     ON pg_proc.pronamespace = proc_namespace.oid
 WHERE
     depend.classid = sqlc.arg(system_catalog)::REGCLASS
-    AND depend.objid = sqlc.arg(object_id)
+    AND depend.objid = ANY(sqlc.arg(object_ids)::BIGINT []::OID [])
     AND depend.deptype = 'n';
 
 -- name: GetTriggers :many

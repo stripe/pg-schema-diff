@@ -4,7 +4,8 @@ templater = placeholder
 large_file_skip_byte_limit = 0
 
 [sqlfluff:templater:placeholder]
-param_regex = sqlc.arg\(.*\)
+param_regex = sqlc\.arg\((?P<param_name>\w+)\)
 # Dummy values that are substituted in for the sqlc variables to allow the formatter to parse the SQL
-1 = 'pg_proc'
-2 = '1'
+table_oids = '{1}'
+system_catalog = 'pg_proc'
+object_id = '1'

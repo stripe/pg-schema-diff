@@ -14,7 +14,7 @@ import (
 
 const getCheckConstraints = `-- name: GetCheckConstraints :many
 SELECT
-    pg_constraint.oid,
+    pg_constraint.oid::BIGINT AS oid,
     pg_constraint.conname::TEXT AS constraint_name,
     (
         SELECT ARRAY_AGG(a.attname)
@@ -46,7 +46,7 @@ WHERE
 `
 
 type GetCheckConstraintsRow struct {
-	Oid                  interface{}
+	Oid                  int64
 	ConstraintName       string
 	ColumnNames          []string
 	TableName            string
@@ -88,7 +88,7 @@ func (q *Queries) GetCheckConstraints(ctx context.Context) ([]GetCheckConstraint
 	return items, nil
 }
 
-const getColumnsForTable = `-- name: GetColumnsForTable :many
+const getColumnsForTables = `-- name: GetColumnsForTables :many
 WITH identity_col_seq AS (
     SELECT
         depend.refobjid AS owner_relid,
@@ -114,6 +114,7 @@ WITH identity_col_seq AS (
 )
 
 SELECT
+    a.attrelid::BIGINT AS table_oid,
     a.attname::TEXT AS column_name,
     a.attnotnull AS is_not_null,
     a.atthasmissing AS has_missing_val_optimization,
@@ -156,13 +157,14 @@ LEFT JOIN
         a.attrelid = identity_col_seq.owner_relid
         AND a.attnum = identity_col_seq.owner_attnum
 WHERE
-    a.attrelid = $1
+    a.attrelid = ANY($1::BIGINT []::OID [])
     AND a.attnum > 0
     AND NOT a.attisdropped
-ORDER BY a.attnum
+ORDER BY a.attrelid, a.attnum
 `
 
-type GetColumnsForTableRow struct {
+type GetColumnsForTablesRow struct {
+	TableOid                  int64
 	ColumnName                string
 	IsNotNull                 bool
 	HasMissingValOptimization bool
@@ -182,16 +184,17 @@ type GetColumnsForTableRow struct {
 	ColumnType                string
 }
 
-func (q *Queries) GetColumnsForTable(ctx context.Context, attrelid interface{}) ([]GetColumnsForTableRow, error) {
-	rows, err := q.db.QueryContext(ctx, getColumnsForTable, attrelid)
+func (q *Queries) GetColumnsForTables(ctx context.Context, tableOids []int64) ([]GetColumnsForTablesRow, error) {
+	rows, err := q.db.QueryContext(ctx, getColumnsForTables, pq.Array(tableOids))
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []GetColumnsForTableRow
+	var items []GetColumnsForTablesRow
 	for rows.Next() {
-		var i GetColumnsForTableRow
+		var i GetColumnsForTablesRow
 		if err := rows.Scan(
+			&i.TableOid,
 			&i.ColumnName,
 			&i.IsNotNull,
 			&i.HasMissingValOptimization,
@@ -225,6 +228,7 @@ func (q *Queries) GetColumnsForTable(ctx context.Context, attrelid interface{}) 
 
 const getDependsOnFunctions = `-- name: GetDependsOnFunctions :many
 SELECT
+    depend.objid::BIGINT AS object_id,
     pg_proc.proname::TEXT AS func_name,
     proc_namespace.nspname::TEXT AS func_schema_name,
     pg_catalog.pg_get_function_identity_arguments(
@@ -240,23 +244,24 @@ INNER JOIN
     ON pg_proc.pronamespace = proc_namespace.oid
 WHERE
     depend.classid = $1::REGCLASS
-    AND depend.objid = $2
+    AND depend.objid = ANY($2::BIGINT []::OID [])
     AND depend.deptype = 'n'
 `
 
 type GetDependsOnFunctionsParams struct {
 	SystemCatalog interface{}
-	ObjectID      interface{}
+	ObjectIds     []int64
 }
 
 type GetDependsOnFunctionsRow struct {
+	ObjectID              int64
 	FuncName              string
 	FuncSchemaName        string
 	FuncIdentityArguments string
 }
 
 func (q *Queries) GetDependsOnFunctions(ctx context.Context, arg GetDependsOnFunctionsParams) ([]GetDependsOnFunctionsRow, error) {
-	rows, err := q.db.QueryContext(ctx, getDependsOnFunctions, arg.SystemCatalog, arg.ObjectID)
+	rows, err := q.db.QueryContext(ctx, getDependsOnFunctions, arg.SystemCatalog, pq.Array(arg.ObjectIds))
 	if err != nil {
 		return nil, err
 	}
@@ -264,7 +269,12 @@ func (q *Queries) GetDependsOnFunctions(ctx context.Context, arg GetDependsOnFun
 	var items []GetDependsOnFunctionsRow
 	for rows.Next() {
 		var i GetDependsOnFunctionsRow
-		if err := rows.Scan(&i.FuncName, &i.FuncSchemaName, &i.FuncIdentityArguments); err != nil {
+		if err := rows.Scan(
+			&i.ObjectID,
+			&i.FuncName,
+			&i.FuncSchemaName,
+			&i.FuncIdentityArguments,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -793,7 +803,7 @@ func (q *Queries) GetPolicies(ctx context.Context) ([]GetPoliciesRow, error) {
 
 const getProcs = `-- name: GetProcs :many
 SELECT
-    pg_proc.oid,
+    pg_proc.oid::BIGINT AS oid,
     pg_proc.proname::TEXT AS func_name,
     proc_namespace.nspname::TEXT AS func_schema_name,
     proc_lang.lanname::TEXT AS func_lang,
@@ -825,7 +835,7 @@ WHERE
 `
 
 type GetProcsRow struct {
-	Oid                   interface{}
+	Oid                   int64
 	FuncName              string
 	FuncSchemaName        string
 	FuncLang              string
@@ -1086,7 +1096,7 @@ func (q *Queries) GetTablePrivileges(ctx context.Context) ([]GetTablePrivilegesR
 
 const getTables = `-- name: GetTables :many
 SELECT
-    c.oid,
+    c.oid::BIGINT AS table_oid,
     c.relname::TEXT AS table_name,
     table_namespace.nspname::TEXT AS table_schema_name,
     c.relreplident::TEXT AS replica_identity,
@@ -1133,7 +1143,7 @@ WHERE
 `
 
 type GetTablesRow struct {
-	Oid                   interface{}
+	TableOid              int64
 	TableName             string
 	TableSchemaName       string
 	ReplicaIdentity       string
@@ -1155,7 +1165,7 @@ func (q *Queries) GetTables(ctx context.Context) ([]GetTablesRow, error) {
 	for rows.Next() {
 		var i GetTablesRow
 		if err := rows.Scan(
-			&i.Oid,
+			&i.TableOid,
 			&i.TableName,
 			&i.TableSchemaName,
 			&i.ReplicaIdentity,
