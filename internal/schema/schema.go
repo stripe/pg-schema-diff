@@ -55,6 +55,7 @@ type Schema struct {
 	NamedSchemas          []NamedSchema
 	Extensions            []Extension
 	Enums                 []Enum
+	CompositeTypes        []CompositeType
 	Tables                []Table
 	Indexes               []Index
 	ForeignKeyConstraints []ForeignKeyConstraint
@@ -72,6 +73,7 @@ func (s Schema) Normalize() Schema {
 	s.NamedSchemas = sortSchemaObjectsByName(s.NamedSchemas)
 	s.Extensions = sortSchemaObjectsByName(s.Extensions)
 	s.Enums = sortSchemaObjectsByName(s.Enums)
+	s.CompositeTypes = sortSchemaObjectsByName(s.CompositeTypes)
 
 	var normTables []Table
 	for _, t := range sortSchemaObjectsByName(s.Tables) {
@@ -210,6 +212,22 @@ type Extension struct {
 type Enum struct {
 	SchemaQualifiedName
 	Labels []string
+}
+
+// CompositeType is a stand-alone composite type (CREATE TYPE ... AS (...)). The row types Postgres creates for
+// tables, views and other relations are not included.
+type CompositeType struct {
+	SchemaQualifiedName
+	// Attributes are in declaration order, which is significant.
+	Attributes []CompositeTypeAttribute
+}
+
+type CompositeTypeAttribute struct {
+	Name string
+	// Type is the output of pg_catalog.format_type
+	Type string
+	// Collation is empty if the attribute's type is not collatable
+	Collation SchemaQualifiedName
 }
 
 type Table struct {
@@ -702,6 +720,13 @@ func (s *schemaFetcher) getSchema(ctx context.Context) (Schema, error) {
 		return Schema{}, fmt.Errorf("starting enums future: %w", err)
 	}
 
+	compositeTypesFuture, err := concurrent.SubmitFuture(ctx, goroutineRunner, func() ([]CompositeType, error) {
+		return s.fetchCompositeTypes(ctx)
+	})
+	if err != nil {
+		return Schema{}, fmt.Errorf("starting composite types future: %w", err)
+	}
+
 	tablesFuture, err := concurrent.SubmitFuture(ctx, goroutineRunner, func() ([]Table, error) {
 		return s.fetchTables(ctx)
 	})
@@ -780,6 +805,11 @@ func (s *schemaFetcher) getSchema(ctx context.Context) (Schema, error) {
 		return Schema{}, fmt.Errorf("getting enums: %w", err)
 	}
 
+	compositeTypes, err := compositeTypesFuture.Get(ctx)
+	if err != nil {
+		return Schema{}, fmt.Errorf("getting composite types: %w", err)
+	}
+
 	tables, err := tablesFuture.Get(ctx)
 	if err != nil {
 		return Schema{}, fmt.Errorf("getting tables: %w", err)
@@ -829,6 +859,7 @@ func (s *schemaFetcher) getSchema(ctx context.Context) (Schema, error) {
 		NamedSchemas:          schemas,
 		Extensions:            extensions,
 		Enums:                 enums,
+		CompositeTypes:        compositeTypes,
 		Tables:                tables,
 		Indexes:               indexes,
 		ForeignKeyConstraints: fkCons,
@@ -922,6 +953,52 @@ func (s *schemaFetcher) fetchEnums(ctx context.Context) ([]Enum, error) {
 	)
 
 	return enums, nil
+}
+
+func (s *schemaFetcher) fetchCompositeTypes(ctx context.Context) ([]CompositeType, error) {
+	rawRows, err := s.q.GetCompositeTypes(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("GetCompositeTypes: %w", err)
+	}
+
+	// The query returns one row per attribute (or a single row with an empty attribute for a type without
+	// attributes), ordered by type and then attribute number.
+	var compositeTypes []CompositeType
+	for _, row := range rawRows {
+		name := SchemaQualifiedName{
+			SchemaName:  row.TypeSchemaName,
+			EscapedName: EscapeIdentifier(row.TypeName),
+		}
+		if len(compositeTypes) == 0 || compositeTypes[len(compositeTypes)-1].SchemaQualifiedName != name {
+			compositeTypes = append(compositeTypes, CompositeType{SchemaQualifiedName: name})
+		}
+		if row.AttributeName == "" {
+			continue
+		}
+		collation := SchemaQualifiedName{}
+		if len(row.CollationName) > 0 {
+			collation = SchemaQualifiedName{
+				EscapedName: EscapeIdentifier(row.CollationName),
+				SchemaName:  row.CollationSchemaName,
+			}
+		}
+		last := &compositeTypes[len(compositeTypes)-1]
+		last.Attributes = append(last.Attributes, CompositeTypeAttribute{
+			Name:      row.AttributeName,
+			Type:      row.AttributeType,
+			Collation: collation,
+		})
+	}
+
+	compositeTypes = filterSliceByName(
+		compositeTypes,
+		func(compositeType CompositeType) SchemaQualifiedName {
+			return compositeType.SchemaQualifiedName
+		},
+		s.nameFilter,
+	)
+
+	return compositeTypes, nil
 }
 
 func (s *schemaFetcher) fetchTables(ctx context.Context) ([]Table, error) {
