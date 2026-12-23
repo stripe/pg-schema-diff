@@ -475,6 +475,7 @@ SELECT
     i.indisvalid AS index_is_valid,
     i.indisprimary AS index_is_pk,
     i.indisunique AS index_is_unique,
+    i.indisclustered AS index_is_clustered,
     COALESCE(parent_c.relname, '')::TEXT AS parent_index_name,
     COALESCE(parent_namespace.nspname, '')::TEXT AS parent_index_schema_name,
     (
@@ -537,6 +538,7 @@ type GetIndexesRow struct {
 	IndexIsValid          bool
 	IndexIsPk             bool
 	IndexIsUnique         bool
+	IndexIsClustered      bool
 	ParentIndexName       string
 	ParentIndexSchemaName string
 	ColumnNames           []string
@@ -565,6 +567,7 @@ func (q *Queries) GetIndexes(ctx context.Context) ([]GetIndexesRow, error) {
 			&i.IndexIsValid,
 			&i.IndexIsPk,
 			&i.IndexIsUnique,
+			&i.IndexIsClustered,
 			&i.ParentIndexName,
 			&i.ParentIndexSchemaName,
 			pq.Array(&i.ColumnNames),

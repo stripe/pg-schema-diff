@@ -536,6 +536,9 @@ func buildIndexDiff(deps indexDiffConfig, old, new schema.Index) (diff indexDiff
 		updatedOld.IsInvalid = new.IsInvalid
 	}
 
+	// The CLUSTER ON marker is set and cleared with ALTER TABLE; the index itself is unchanged.
+	updatedOld.IsClustered = new.IsClustered
+
 	recreateIndex := !cmp.Equal(updatedOld, new)
 	return indexDiff{
 		oldAndNew: oldAndNew[schema.Index]{
@@ -1845,6 +1848,10 @@ func (isg *indexSQLVertexGenerator) addIdxStmtsWithHazards(index schema.Index) (
 		stmts = append(stmts, buildAttachIndex(index))
 	}
 
+	if index.IsClustered {
+		stmts = append(stmts, buildClusterOnStatement(index))
+	}
+
 	return stmts, nil
 }
 
@@ -1976,11 +1983,53 @@ func (isg *indexSQLVertexGenerator) Alter(diff indexDiff) ([]Statement, error) {
 		diff.old.ParentIdx = diff.new.ParentIdx
 	}
 
+	if !diff.old.IsClustered && diff.new.IsClustered {
+		stmts = append(stmts, buildClusterOnStatement(diff.new))
+	} else if diff.old.IsClustered && !diff.new.IsClustered && !isg.isAnotherIndexClustered(diff.new) {
+		// Marking another index of the relation CLUSTER ON clears this one's marker. Clearing it here as well could
+		// run after that statement and clear the new marker, so it is only done when no other index takes over.
+		stmts = append(stmts, buildSetWithoutClusterStatement(diff.new))
+	}
+	diff.old.IsClustered = diff.new.IsClustered
+
 	if !cmp.Equal(diff.old, diff.new) {
 		return nil, fmt.Errorf("index diff could not be resolved %s", cmp.Diff(diff.old, diff.new))
 	}
 
 	return stmts, nil
+}
+
+// isAnotherIndexClustered reports whether another index of the same relation is clustered in the new schema.
+func (isg *indexSQLVertexGenerator) isAnotherIndexClustered(index schema.Index) bool {
+	for _, other := range isg.indexesInNewSchemaByName {
+		if other.IsClustered && other.OwningRelName == index.OwningRelName && other.GetName() != index.GetName() {
+			return true
+		}
+	}
+	return false
+}
+
+func buildClusterOnStatement(index schema.Index) Statement {
+	return Statement{
+		DDL:         fmt.Sprintf("ALTER %s %s CLUSTER ON %s", owningRelKeyword(index), index.OwningRelName.GetFQEscapedName(), schema.EscapeIdentifier(index.Name)),
+		Timeout:     statementTimeoutDefault,
+		LockTimeout: lockTimeoutDefault,
+	}
+}
+
+func buildSetWithoutClusterStatement(index schema.Index) Statement {
+	return Statement{
+		DDL:         fmt.Sprintf("ALTER %s %s SET WITHOUT CLUSTER", owningRelKeyword(index), index.OwningRelName.GetFQEscapedName()),
+		Timeout:     statementTimeoutDefault,
+		LockTimeout: lockTimeoutDefault,
+	}
+}
+
+func owningRelKeyword(index schema.Index) string {
+	if index.OwningRelKind == schema.RelKindMaterializedView {
+		return "MATERIALIZED VIEW"
+	}
+	return "TABLE"
 }
 
 func (isg *indexSQLVertexGenerator) isIndexOnPartitionedTable(index schema.Index) (bool, error) {

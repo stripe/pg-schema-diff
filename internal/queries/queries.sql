@@ -151,6 +151,7 @@ SELECT
     i.indisvalid AS index_is_valid,
     i.indisprimary AS index_is_pk,
     i.indisunique AS index_is_unique,
+    i.indisclustered AS index_is_clustered,
     COALESCE(parent_c.relname, '')::TEXT AS parent_index_name,
     COALESCE(parent_namespace.nspname, '')::TEXT AS parent_index_schema_name,
     (
