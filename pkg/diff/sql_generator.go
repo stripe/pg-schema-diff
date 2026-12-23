@@ -94,6 +94,10 @@ type (
 		oldAndNew[schema.Enum]
 	}
 
+	textSearchConfigDiff struct {
+		oldAndNew[schema.TextSearchConfig]
+	}
+
 	extensionDiff struct {
 		oldAndNew[schema.Extension]
 	}
@@ -146,6 +150,7 @@ type schemaDiff struct {
 	namedSchemaDiffs          listDiff[schema.NamedSchema, namedSchemaDiff]
 	extensionDiffs            listDiff[schema.Extension, extensionDiff]
 	enumDiffs                 listDiff[schema.Enum, enumDiff]
+	textSearchConfigDiffs     listDiff[schema.TextSearchConfig, textSearchConfigDiff]
 	tableDiffs                listDiff[schema.Table, tableDiff]
 	indexDiffs                listDiff[schema.Index, indexDiff]
 	foreignKeyConstraintDiffs listDiff[schema.ForeignKeyConstraint, foreignKeyConstraintDiff]
@@ -232,6 +237,18 @@ func buildSchemaDiff(old, new schema.Schema) (schemaDiff, bool, error) {
 	})
 	if err != nil {
 		return schemaDiff{}, false, fmt.Errorf("diffing enums: %w", err)
+	}
+
+	textSearchConfigDiffs, err := diffLists(old.TextSearchConfigs, new.TextSearchConfigs, func(old, new schema.TextSearchConfig, _, _ int) (textSearchConfigDiff, bool, error) {
+		return textSearchConfigDiff{
+			oldAndNew[schema.TextSearchConfig]{
+				old: old,
+				new: new,
+			},
+		}, false, nil
+	})
+	if err != nil {
+		return schemaDiff{}, false, fmt.Errorf("diffing text search configs: %w", err)
 	}
 
 	tableDiffs, err := diffLists(old.Tables, new.Tables, buildTableDiff)
@@ -347,6 +364,7 @@ func buildSchemaDiff(old, new schema.Schema) (schemaDiff, bool, error) {
 		namedSchemaDiffs:          schemaDiffs,
 		extensionDiffs:            extensionDiffs,
 		enumDiffs:                 enumDiffs,
+		textSearchConfigDiffs:     textSearchConfigDiffs,
 		tableDiffs:                tableDiffs,
 		indexDiffs:                indexesDiff,
 		foreignKeyConstraintDiffs: foreignKeyConstraintDiffs,
@@ -594,6 +612,11 @@ func (s schemaSQLGenerator) Alter(diff schemaDiff) ([]Statement, error) {
 		return nil, fmt.Errorf("resolving enum diff: %w", err)
 	}
 
+	textSearchConfigStatements, err := diff.textSearchConfigDiffs.resolveToSQLGroupedByEffect(&textSearchConfigSQLGenerator{})
+	if err != nil {
+		return nil, fmt.Errorf("resolving text search config diff: %w", err)
+	}
+
 	attachPartitionGenerator := newAttachPartitionSQLVertexGenerator(diff.new.Indexes, diff.tableDiffs.adds)
 	attachPartitionsPartialGraph, err := generatePartialGraph(legacyToNewSqlVertexGenerator[schema.Table, tableDiff](attachPartitionGenerator), diff.tableDiffs)
 	if err != nil {
@@ -710,7 +733,12 @@ func (s schemaSQLGenerator) Alter(diff schemaDiff) ([]Statement, error) {
 	statements = append(statements, extensionStatements.Alters...)
 	statements = append(statements, enumStatements.Adds...)
 	statements = append(statements, enumStatements.Alters...)
+	// Text search configurations use dictionaries that extensions may provide, and indexes, columns and functions use
+	// them, so they are created after extensions and before the SQL graph.
+	statements = append(statements, textSearchConfigStatements.Adds...)
+	statements = append(statements, textSearchConfigStatements.Alters...)
 	statements = append(statements, graphStatements...)
+	statements = append(statements, textSearchConfigStatements.Deletes...)
 	statements = append(statements, enumStatements.Deletes...)
 	statements = append(statements, extensionStatements.Deletes...)
 	statements = append(statements, namedSchemaStatements.Deletes...)

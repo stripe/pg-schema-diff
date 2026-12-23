@@ -1181,6 +1181,88 @@ func (q *Queries) GetTables(ctx context.Context) ([]GetTablesRow, error) {
 	return items, nil
 }
 
+const getTextSearchConfigs = `-- name: GetTextSearchConfigs :many
+SELECT
+    cfg.cfgname::TEXT AS config_name,
+    cfg_namespace.nspname::TEXT AS config_schema_name,
+    prs.prsname::TEXT AS parser_name,
+    prs_namespace.nspname::TEXT AS parser_schema_name,
+    COALESCE(tok.alias, '')::TEXT AS token_type,
+    COALESCE(dict.dictname, '')::TEXT AS dictionary_name,
+    COALESCE(dict_namespace.nspname, '')::TEXT AS dictionary_schema_name
+FROM pg_catalog.pg_ts_config AS cfg
+INNER JOIN
+    pg_catalog.pg_namespace AS cfg_namespace
+    ON cfg.cfgnamespace = cfg_namespace.oid
+INNER JOIN pg_catalog.pg_ts_parser AS prs ON cfg.cfgparser = prs.oid
+INNER JOIN
+    pg_catalog.pg_namespace AS prs_namespace
+    ON prs.prsnamespace = prs_namespace.oid
+LEFT JOIN pg_catalog.pg_ts_config_map AS map ON cfg.oid = map.mapcfg
+LEFT JOIN
+    LATERAL pg_catalog.ts_token_type(cfg.cfgparser) AS tok
+    ON map.maptokentype = tok.tokid
+LEFT JOIN pg_catalog.pg_ts_dict AS dict ON map.mapdict = dict.oid
+LEFT JOIN
+    pg_catalog.pg_namespace AS dict_namespace
+    ON dict.dictnamespace = dict_namespace.oid
+WHERE
+    cfg_namespace.nspname NOT IN ('pg_catalog', 'information_schema')
+    AND cfg_namespace.nspname !~ '^pg_toast'
+    AND cfg_namespace.nspname !~ '^pg_temp'
+    -- Exclude text search configurations belonging to extensions
+    AND NOT EXISTS (
+        SELECT ext_depend.objid
+        FROM pg_catalog.pg_depend AS ext_depend
+        WHERE
+            ext_depend.classid = 'pg_ts_config'::REGCLASS
+            AND ext_depend.objid = cfg.oid
+            AND ext_depend.deptype = 'e'
+    )
+ORDER BY cfg_namespace.nspname, cfg.cfgname, tok.alias, map.mapseqno
+`
+
+type GetTextSearchConfigsRow struct {
+	ConfigName           string
+	ConfigSchemaName     string
+	ParserName           string
+	ParserSchemaName     string
+	TokenType            string
+	DictionaryName       string
+	DictionarySchemaName string
+}
+
+func (q *Queries) GetTextSearchConfigs(ctx context.Context) ([]GetTextSearchConfigsRow, error) {
+	rows, err := q.db.QueryContext(ctx, getTextSearchConfigs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []GetTextSearchConfigsRow
+	for rows.Next() {
+		var i GetTextSearchConfigsRow
+		if err := rows.Scan(
+			&i.ConfigName,
+			&i.ConfigSchemaName,
+			&i.ParserName,
+			&i.ParserSchemaName,
+			&i.TokenType,
+			&i.DictionaryName,
+			&i.DictionarySchemaName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const getTriggers = `-- name: GetTriggers :many
 SELECT
     trig.tgname::TEXT AS trigger_name,
