@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -2139,9 +2140,11 @@ func (isg *indexSQLVertexGenerator) addDepsOnRelationAddAlterIfNecessary(index s
 	}
 
 	parentTableColumnsByName := buildSchemaObjByNameMap(parentTable.Columns)
-	for _, idxColumn := range index.Columns {
+	for _, idxColumn := range append(slices.Clone(index.Columns), index.ExprColumns...) {
 		// We need to force the index drop to come before the statements to drop columns. Otherwise, the columns
-		// drops will force the index to drop non-concurrently
+		// drops will force the index to drop non-concurrently, and the later index drop will fail because the
+		// index no longer exists. This includes columns only referenced by an expression or a partial index's
+		// predicate.
 		if _, columnStillPresent := parentTableColumnsByName[idxColumn]; !columnStillPresent {
 			return addAlterColumnDeps
 		}
