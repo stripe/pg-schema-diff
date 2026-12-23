@@ -141,6 +141,38 @@ SELECT
         END, ''
     )::TEXT AS generation_expression,
     (a.attgenerated = 's') AS is_generated,
+    -- The other columns of the table that a generated column's expression
+    -- references. Depending on the Postgres version, the dependency is
+    -- recorded either on the column's default (pg_attrdef) or on the column
+    -- itself. NULL for columns that aren't generated.
+    (
+        SELECT
+            ARRAY_AGG(
+                DISTINCT ref_attr.attname::TEXT
+            )
+        FROM pg_catalog.pg_depend AS depend
+        INNER JOIN pg_catalog.pg_attribute AS ref_attr
+            ON
+                depend.refobjid = ref_attr.attrelid
+                AND depend.refobjsubid = ref_attr.attnum
+        WHERE
+            a.attgenerated = 's'
+            AND depend.refclassid = 'pg_class'::REGCLASS
+            AND depend.refobjid = a.attrelid
+            AND depend.refobjsubid > 0
+            AND depend.refobjsubid != a.attnum
+            AND (
+                (
+                    depend.classid = 'pg_attrdef'::REGCLASS
+                    AND depend.objid = d.oid
+                )
+                OR (
+                    depend.classid = 'pg_class'::REGCLASS
+                    AND depend.objid = a.attrelid
+                    AND depend.objsubid = a.attnum
+                )
+            )
+    )::TEXT [] AS generation_depends_on_columns,
     pg_catalog.format_type(a.atttypid, a.atttypmod) AS column_type
 FROM pg_catalog.pg_attribute AS a
 LEFT JOIN
@@ -163,23 +195,24 @@ ORDER BY a.attnum
 `
 
 type GetColumnsForTableRow struct {
-	ColumnName                string
-	IsNotNull                 bool
-	HasMissingValOptimization bool
-	ColumnSize                int16
-	IdentityType              string
-	StartValue                sql.NullInt64
-	IncrementValue            sql.NullInt64
-	MaxValue                  sql.NullInt64
-	MinValue                  sql.NullInt64
-	CacheSize                 sql.NullInt64
-	IsCycle                   sql.NullBool
-	CollationName             string
-	CollationSchemaName       string
-	DefaultValue              string
-	GenerationExpression      string
-	IsGenerated               bool
-	ColumnType                string
+	ColumnName                 string
+	IsNotNull                  bool
+	HasMissingValOptimization  bool
+	ColumnSize                 int16
+	IdentityType               string
+	StartValue                 sql.NullInt64
+	IncrementValue             sql.NullInt64
+	MaxValue                   sql.NullInt64
+	MinValue                   sql.NullInt64
+	CacheSize                  sql.NullInt64
+	IsCycle                    sql.NullBool
+	CollationName              string
+	CollationSchemaName        string
+	DefaultValue               string
+	GenerationExpression       string
+	IsGenerated                bool
+	GenerationDependsOnColumns []string
+	ColumnType                 string
 }
 
 func (q *Queries) GetColumnsForTable(ctx context.Context, attrelid interface{}) ([]GetColumnsForTableRow, error) {
@@ -208,6 +241,7 @@ func (q *Queries) GetColumnsForTable(ctx context.Context, attrelid interface{}) 
 			&i.DefaultValue,
 			&i.GenerationExpression,
 			&i.IsGenerated,
+			pq.Array(&i.GenerationDependsOnColumns),
 			&i.ColumnType,
 		); err != nil {
 			return nil, err

@@ -1370,6 +1370,158 @@ var columnAcceptanceTestCases = []acceptanceTestCase{
 		},
 		expectEmptyPlan: true,
 	},
+	{
+		name: "Alter type of column used by a generated column",
+		oldSchemaDDL: []string{
+			`
+            CREATE TABLE t (
+                id INTEGER PRIMARY KEY,
+                c INTEGER,
+                g INTEGER GENERATED ALWAYS AS (c * 2) STORED
+            );
+			`,
+		},
+		newSchemaDDL: []string{
+			`
+            CREATE TABLE t (
+                id INTEGER PRIMARY KEY,
+                c BIGINT,
+                g INTEGER GENERATED ALWAYS AS (c * 2) STORED
+            );
+			`,
+		},
+		expectedHazardTypes: []diff.MigrationHazardType{
+			diff.MigrationHazardTypeAcquiresAccessExclusiveLock,
+			diff.MigrationHazardTypeDeletesData,
+			diff.MigrationHazardTypeImpactsDatabasePerformance,
+		},
+		expectedPlanDDL: []string{
+			"ALTER TABLE \"public\".\"t\" DROP COLUMN \"g\"",
+			"ALTER TABLE \"public\".\"t\" ALTER COLUMN \"c\" SET DATA TYPE bigint using \"c\"::bigint",
+			"ANALYZE \"public\".\"t\" (\"c\")",
+			"ALTER TABLE \"public\".\"t\" ADD COLUMN \"g\" integer GENERATED ALWAYS AS ((c * 2)) STORED",
+		},
+	},
+	{
+		name: "Alter type of column used by a generated column with an index, in the middle of the table",
+		oldSchemaDDL: []string{
+			`
+            CREATE TABLE tabs (
+                id SERIAL PRIMARY KEY,
+                title VARCHAR(100) NOT NULL,
+                search_vector tsvector GENERATED ALWAYS AS (to_tsvector('simple', title)) STORED,
+                upper_title TEXT GENERATED ALWAYS AS (upper(title)) STORED,
+                id_plus_one INTEGER GENERATED ALWAYS AS (id + 1) STORED,
+                artist TEXT,
+                CONSTRAINT upper_title_not_empty CHECK (length(upper_title) > 0)
+            );
+            CREATE INDEX tabs_search_vector_idx ON tabs USING gin (search_vector);
+            CREATE INDEX tabs_upper_title_artist_idx ON tabs (upper_title, artist);
+			`,
+		},
+		newSchemaDDL: []string{
+			`
+            CREATE TABLE tabs (
+                id SERIAL PRIMARY KEY,
+                title TEXT NOT NULL,
+                search_vector tsvector GENERATED ALWAYS AS (to_tsvector('simple', title)) STORED,
+                upper_title TEXT GENERATED ALWAYS AS (upper(title)) STORED,
+                id_plus_one INTEGER GENERATED ALWAYS AS (id + 1) STORED,
+                artist TEXT,
+                CONSTRAINT upper_title_not_empty CHECK (length(upper_title) > 0)
+            );
+            CREATE INDEX tabs_search_vector_idx ON tabs USING gin (search_vector);
+            CREATE INDEX tabs_upper_title_artist_idx ON tabs (upper_title, artist);
+			`,
+		},
+		// The generated columns that depend on title are dropped and added back, so they move to the end of the table.
+		// The generated column that doesn't depend on title is left alone.
+		expectedDBSchemaDDL: []string{
+			`
+            CREATE TABLE tabs (
+                id SERIAL PRIMARY KEY,
+                title TEXT NOT NULL,
+                id_plus_one INTEGER GENERATED ALWAYS AS (id + 1) STORED,
+                artist TEXT,
+                search_vector tsvector GENERATED ALWAYS AS (to_tsvector('simple', title)) STORED,
+                upper_title TEXT GENERATED ALWAYS AS (upper(title)) STORED,
+                CONSTRAINT upper_title_not_empty CHECK (length(upper_title) > 0)
+            );
+            CREATE INDEX tabs_search_vector_idx ON tabs USING gin (search_vector);
+            CREATE INDEX tabs_upper_title_artist_idx ON tabs (upper_title, artist);
+			`,
+		},
+		expectedHazardTypes: []diff.MigrationHazardType{
+			diff.MigrationHazardTypeAcquiresAccessExclusiveLock,
+			diff.MigrationHazardTypeDeletesData,
+			diff.MigrationHazardTypeImpactsDatabasePerformance,
+			diff.MigrationHazardTypeIndexBuild,
+			diff.MigrationHazardTypeIndexDropped,
+		},
+	},
+	{
+		name: "Alter type of column used by a generated column on a partitioned table",
+		oldSchemaDDL: []string{
+			`
+            CREATE TABLE t (
+                id INTEGER,
+                c INTEGER,
+                g INTEGER GENERATED ALWAYS AS (c * 2) STORED,
+                PRIMARY KEY (id)
+            ) PARTITION BY RANGE (id);
+            CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (0) TO (100);
+            CREATE TABLE t_2 PARTITION OF t FOR VALUES FROM (100) TO (200);
+			`,
+		},
+		newSchemaDDL: []string{
+			`
+            CREATE TABLE t (
+                id INTEGER,
+                c BIGINT,
+                g INTEGER GENERATED ALWAYS AS (c * 2) STORED,
+                PRIMARY KEY (id)
+            ) PARTITION BY RANGE (id);
+            CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (0) TO (100);
+            CREATE TABLE t_2 PARTITION OF t FOR VALUES FROM (100) TO (200);
+			`,
+		},
+		expectedHazardTypes: []diff.MigrationHazardType{
+			diff.MigrationHazardTypeAcquiresAccessExclusiveLock,
+			diff.MigrationHazardTypeDeletesData,
+			diff.MigrationHazardTypeImpactsDatabasePerformance,
+		},
+	},
+	{
+		name: "Alter type of column not used by a generated column",
+		oldSchemaDDL: []string{
+			`
+            CREATE TABLE t (
+                id INTEGER PRIMARY KEY,
+                c INTEGER,
+                d INTEGER,
+                g INTEGER GENERATED ALWAYS AS (c * 2) STORED
+            );
+			`,
+		},
+		newSchemaDDL: []string{
+			`
+            CREATE TABLE t (
+                id INTEGER PRIMARY KEY,
+                c INTEGER,
+                d BIGINT,
+                g INTEGER GENERATED ALWAYS AS (c * 2) STORED
+            );
+			`,
+		},
+		expectedHazardTypes: []diff.MigrationHazardType{
+			diff.MigrationHazardTypeAcquiresAccessExclusiveLock,
+			diff.MigrationHazardTypeImpactsDatabasePerformance,
+		},
+		expectedPlanDDL: []string{
+			"ALTER TABLE \"public\".\"t\" ALTER COLUMN \"d\" SET DATA TYPE bigint using \"d\"::bigint",
+			"ANALYZE \"public\".\"t\" (\"d\")",
+		},
+	},
 }
 
 func TestColumnTestCases(t *testing.T) {

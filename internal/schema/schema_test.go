@@ -239,7 +239,7 @@ var (
 			GRANT SELECT ON schema_2.foo TO some_role_1;
 			GRANT INSERT ON schema_2.foo TO some_role_2 WITH GRANT OPTION;
 		`},
-			expectedHash: "4c2174e2cac3956b",
+			expectedHash: "4364a3f77d01941c",
 			expectedSchema: Schema{
 				NamedSchemas: []NamedSchema{
 					{Name: "public"},
@@ -591,7 +591,7 @@ var (
 			ALTER TABLE foo_fk_1 ADD CONSTRAINT foo_fk_1_fk FOREIGN KEY (author, content) REFERENCES foo_1 (author, content)
 				NOT VALID;
 		`},
-			expectedHash: "32c5a9c52dcfb15e",
+			expectedHash: "3555b48b3fb7973d",
 			expectedSchema: Schema{
 				NamedSchemas: []NamedSchema{
 					{Name: "public"},
@@ -1196,6 +1196,52 @@ var (
 						SchemaQualifiedName: SchemaQualifiedName{SchemaName: "public", EscapedName: "\"foo\""},
 						Columns: []Column{
 							{Name: "value", Type: "text", IsNullable: true, Size: -1, Collation: defaultCollation},
+						},
+						CheckConstraints: nil,
+						ReplicaIdentity:  ReplicaIdentityDefault,
+					},
+				},
+			},
+		},
+		{
+			name: "Generated columns",
+			ddl: []string{`
+			CREATE TABLE foo (
+				a INT,
+				"B c" INT,
+				d INT,
+				sum INT GENERATED ALWAYS AS (a + "B c") STORED,
+				const INT GENERATED ALWAYS AS (1) STORED
+			);
+		`},
+			expectedSchema: Schema{
+				NamedSchemas: []NamedSchema{
+					{Name: "public"},
+				},
+				Tables: []Table{
+					{
+						SchemaQualifiedName: SchemaQualifiedName{SchemaName: "public", EscapedName: "\"foo\""},
+						Columns: []Column{
+							{Name: "a", Type: "integer", IsNullable: true, Size: 4},
+							{Name: "B c", Type: "integer", IsNullable: true, Size: 4},
+							{Name: "d", Type: "integer", IsNullable: true, Size: 4},
+							{
+								Name:                       "sum",
+								Type:                       "integer",
+								IsNullable:                 true,
+								Size:                       4,
+								IsGenerated:                true,
+								GenerationExpression:       "(a + \"B c\")",
+								GenerationDependsOnColumns: []string{"B c", "a"},
+							},
+							{
+								Name:                 "const",
+								Type:                 "integer",
+								IsNullable:           true,
+								Size:                 4,
+								IsGenerated:          true,
+								GenerationExpression: "1",
+							},
 						},
 						CheckConstraints: nil,
 						ReplicaIdentity:  ReplicaIdentityDefault,

@@ -111,6 +111,19 @@ func (s Schema) Normalize() Schema {
 func normalizeTable(t Table) Table {
 	// Don't normalize columns order. their order is derived from the postgres catalogs
 	// (relevant to data packing)
+	if t.Columns != nil {
+		normColumns := make([]Column, len(t.Columns))
+		for i, column := range t.Columns {
+			if len(column.GenerationDependsOnColumns) > 0 {
+				column.GenerationDependsOnColumns = sortByKey(column.GenerationDependsOnColumns, func(s string) string {
+					return s
+				})
+			}
+			normColumns[i] = column
+		}
+		t.Columns = normColumns
+	}
+
 	var normCheckConstraints []CheckConstraint
 	for _, checkConstraint := range sortSchemaObjectsByName(t.CheckConstraints) {
 		checkConstraint.DependsOnFunctions = sortSchemaObjectsByName(checkConstraint.DependsOnFunctions)
@@ -296,7 +309,11 @@ type (
 		//   (price * 1.1)
 		// Only populated if IsGenerated is true.
 		GenerationExpression string
-		IsNullable           bool
+		// GenerationDependsOnColumns are the names of the other columns in the table that the generation expression
+		// references. Postgres won't change the type of these columns while the generated column exists.
+		// Only populated if IsGenerated is true.
+		GenerationDependsOnColumns []string
+		IsNullable                 bool
 		// HasMissingValOptimization refers to the 'attmissingval' optimization for adding columns with a default.
 		HasMissingValOptimization bool
 		// Size is the number of bytes required to store the value.
@@ -1031,11 +1048,12 @@ func (s *schemaFetcher) buildTable(
 			//   ''::text
 			//   CURRENT_TIMESTAMP
 			// If empty, indicates that there is no default value.
-			Default:              column.DefaultValue,
-			IsGenerated:          column.IsGenerated,
-			GenerationExpression: column.GenerationExpression,
-			Size:                 int(column.ColumnSize),
-			Identity:             identity,
+			Default:                    column.DefaultValue,
+			IsGenerated:                column.IsGenerated,
+			GenerationExpression:       column.GenerationExpression,
+			GenerationDependsOnColumns: column.GenerationDependsOnColumns,
+			Size:                       int(column.ColumnSize),
+			Identity:                   identity,
 		})
 	}
 
