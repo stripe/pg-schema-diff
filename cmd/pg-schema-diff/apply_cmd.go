@@ -161,10 +161,11 @@ func runPlan(
 		cmdPrintln(cmd, header(fmt.Sprintf("Executing statement %d", getDisplayableStmtIdx(i))))
 		cmdPrintf(cmd, "%s\n\n", statementToPrettyS(stmt))
 		start := time.Now()
-		if _, err := conn.ExecContext(ctx, fmt.Sprintf("SET SESSION statement_timeout = %d", stmt.Timeout.Milliseconds())); err != nil {
+		statementTimeoutSQL, lockTimeoutSQL := sessionTimeoutStatements(stmt)
+		if _, err := conn.ExecContext(ctx, statementTimeoutSQL); err != nil {
 			return fmt.Errorf("setting statement timeout: %w", err)
 		}
-		if _, err := conn.ExecContext(ctx, fmt.Sprintf("SET SESSION lock_timeout = %d", stmt.Timeout.Milliseconds())); err != nil {
+		if _, err := conn.ExecContext(ctx, lockTimeoutSQL); err != nil {
 			return fmt.Errorf("setting lock timeout: %w", err)
 		}
 		if _, err := conn.ExecContext(ctx, stmt.ToSQL()); err != nil {
@@ -175,6 +176,13 @@ func runPlan(
 	cmdPrintln(cmd, header("Complete"))
 
 	return nil
+}
+
+// sessionTimeoutStatements returns the statements used to set the session-level statement_timeout and lock_timeout
+// before executing the given migration statement.
+func sessionTimeoutStatements(stmt diff.Statement) (statementTimeoutSQL string, lockTimeoutSQL string) {
+	return fmt.Sprintf("SET SESSION statement_timeout = %d", stmt.Timeout.Milliseconds()),
+		fmt.Sprintf("SET SESSION lock_timeout = %d", stmt.LockTimeout.Milliseconds())
 }
 
 func getHazardTypes(plan diff.Plan) []diff.MigrationHazardType {
