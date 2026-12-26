@@ -256,8 +256,9 @@ func buildSchemaDiff(old, new schema.Schema) (schemaDiff, bool, error) {
 	}
 
 	fsg := newForeignKeyConstraintSQLVertexGenerator(oldAndNew[schema.Schema]{old: old, new: new}, tableDiffs)
+	oldIndexesByTableName := buildIndexesByTableNameMap(old.Indexes)
 	foreignKeyConstraintDiffs, err := diffLists(old.ForeignKeyConstraints, new.ForeignKeyConstraints, func(old, new schema.ForeignKeyConstraint, _, _ int) (foreignKeyConstraintDiff, bool, error) {
-		return buildForeignKeyConstraintDiff(fsg, addedTablesByName, old, new)
+		return buildForeignKeyConstraintDiff(fsg, addedTablesByName, tableDiffsByName, oldIndexesByTableName, old, new)
 	})
 	if err != nil {
 		return schemaDiff{}, false, fmt.Errorf("diffing foreign key constraints: %w", err)
@@ -1431,8 +1432,7 @@ func (csg *columnSQLVertexGenerator) Alter(diff columnDiff) ([]Statement, error)
 		})
 	}
 
-	if !strings.EqualFold(oldColumn.Type, newColumn.Type) ||
-		!strings.EqualFold(oldColumn.Collation.GetFQEscapedName(), newColumn.Collation.GetFQEscapedName()) {
+	if columnTypeOrCollationChanged(oldColumn, newColumn) {
 		stmts = append(stmts,
 			[]Statement{
 				csg.generateTypeTransformationStatement(
@@ -2421,7 +2421,294 @@ func (a *attachPartitionSQLVertexGenerator) GetDeleteDependencies(_ schema.Table
 	return nil, nil
 }
 
-func buildForeignKeyConstraintDiff(fsg sqlVertexGenerator[schema.ForeignKeyConstraint, foreignKeyConstraintDiff], addedTablesByName map[string]schema.Table, old, new schema.ForeignKeyConstraint) (foreignKeyConstraintDiff, bool, error) {
+func columnTypeOrCollationChanged(oldColumn, newColumn schema.Column) bool {
+	return !strings.EqualFold(oldColumn.Type, newColumn.Type) ||
+		!strings.EqualFold(oldColumn.Collation.GetFQEscapedName(), newColumn.Collation.GetFQEscapedName())
+}
+
+func parseLeadingSQLIdentifier(s string) (string, string, bool) {
+	s = strings.TrimSpace(s)
+	if len(s) == 0 {
+		return "", "", false
+	}
+	if s[0] == '"' {
+		var b strings.Builder
+		for i := 1; i < len(s); i++ {
+			if s[i] == '"' {
+				if i+1 < len(s) && s[i+1] == '"' {
+					b.WriteByte('"')
+					i++
+					continue
+				}
+				return b.String(), s[i+1:], true
+			}
+			b.WriteByte(s[i])
+		}
+		return "", "", false
+	}
+	if s[0] == '(' {
+		return "", "", false
+	}
+	end := 0
+	for end < len(s) {
+		c := s[end]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' {
+			end++
+		} else {
+			break
+		}
+	}
+	if end == 0 {
+		return "", "", false
+	}
+	return s[:end], s[end:], true
+}
+
+func splitTopLevelComma(s string) []string {
+	var parts []string
+	depth := 0
+	inQuotes := false
+	start := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '"':
+			if inQuotes && i+1 < len(s) && s[i+1] == '"' {
+				i++
+				continue
+			}
+			inQuotes = !inQuotes
+		case '(':
+			if !inQuotes {
+				depth++
+			}
+		case ')':
+			if !inQuotes && depth > 0 {
+				depth--
+			}
+		case ',':
+			if !inQuotes && depth == 0 {
+				parts = append(parts, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts
+}
+
+func extractParenContent(s string) (string, bool) {
+	openIdx := strings.IndexByte(s, '(')
+	if openIdx < 0 {
+		return "", false
+	}
+	depth := 0
+	inQuotes := false
+	for i := openIdx; i < len(s); i++ {
+		switch s[i] {
+		case '"':
+			if inQuotes && i+1 < len(s) && s[i+1] == '"' {
+				i++
+				continue
+			}
+			inQuotes = !inQuotes
+		case '(':
+			if !inQuotes {
+				depth++
+			}
+		case ')':
+			if !inQuotes {
+				depth--
+				if depth == 0 {
+					return s[openIdx+1 : i], true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func extractForeignKeyReferencedColumns(constraintDef string) ([]string, bool) {
+	upper := strings.ToUpper(constraintDef)
+	refIdx := strings.Index(upper, "REFERENCES ")
+	if refIdx < 0 {
+		return nil, false
+	}
+	rest := constraintDef[refIdx+len("REFERENCES "):]
+	content, ok := extractParenContent(rest)
+	if !ok {
+		return nil, false
+	}
+	parts := splitTopLevelComma(content)
+	cols := make([]string, 0, len(parts))
+	for _, p := range parts {
+		ident, _, ok := parseLeadingSQLIdentifier(p)
+		if !ok {
+			return nil, false
+		}
+		cols = append(cols, ident)
+	}
+	return cols, len(cols) > 0
+}
+
+func extractIndexKeyColumns(indexDef schema.GetIndexDefStatement) ([]string, bool) {
+	def := string(indexDef)
+	if def == "" {
+		return nil, false
+	}
+	upper := strings.ToUpper(def)
+	usingIdx := strings.Index(upper, "USING ")
+	if usingIdx < 0 {
+		return nil, false
+	}
+	rest := def[usingIdx+len("USING "):]
+	content, ok := extractParenContent(rest)
+	if !ok {
+		return nil, false
+	}
+	parts := splitTopLevelComma(content)
+	cols := make([]string, 0, len(parts))
+	for _, p := range parts {
+		ident, _, ok := parseLeadingSQLIdentifier(p)
+		if !ok {
+			// Expression index key: cannot back a foreign key constraint.
+			return []string{}, true
+		}
+		cols = append(cols, ident)
+	}
+	return cols, len(cols) > 0
+}
+
+func indexHasChangedIncludeColumn(idx schema.Index, refCols []string, changedCols map[string]bool) bool {
+	keyCols, hasKeyCols := extractIndexKeyColumns(idx.GetIndexDefStmt)
+	var keySet map[string]bool
+	if hasKeyCols {
+		keySet = make(map[string]bool, len(keyCols))
+		for _, c := range keyCols {
+			keySet[c] = true
+		}
+		if len(refCols) > 0 {
+			if len(keyCols) != len(refCols) {
+				return false
+			}
+			for _, c := range refCols {
+				if !keySet[c] {
+					return false
+				}
+			}
+		}
+	} else {
+		if len(refCols) == 0 {
+			return false
+		}
+		colSet := make(map[string]bool, len(idx.Columns))
+		for _, c := range idx.Columns {
+			colSet[c] = true
+		}
+		keySet = make(map[string]bool, len(refCols))
+		for _, c := range refCols {
+			if !colSet[c] {
+				return false
+			}
+			keySet[c] = true
+		}
+	}
+	for _, colName := range idx.Columns {
+		if !keySet[colName] && changedCols[colName] {
+			return true
+		}
+	}
+	return false
+}
+
+func isSQLIdentChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$'
+}
+
+func isPartialIndexDef(indexDef schema.GetIndexDefStatement) bool {
+	def := string(indexDef)
+	depth := 0
+	inDoubleQuotes := false
+	inSingleQuotes := false
+	for i := 0; i < len(def); i++ {
+		switch def[i] {
+		case '"':
+			if !inSingleQuotes {
+				if inDoubleQuotes && i+1 < len(def) && def[i+1] == '"' {
+					i++
+					continue
+				}
+				inDoubleQuotes = !inDoubleQuotes
+			}
+		case '\'':
+			if !inDoubleQuotes {
+				if inSingleQuotes && i+1 < len(def) && def[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingleQuotes = !inSingleQuotes
+			}
+		case '(':
+			if !inDoubleQuotes && !inSingleQuotes {
+				depth++
+			}
+		case ')':
+			if !inDoubleQuotes && !inSingleQuotes && depth > 0 {
+				depth--
+			}
+		default:
+			if depth == 0 && !inDoubleQuotes && !inSingleQuotes && i+5 <= len(def) && strings.EqualFold(def[i:i+5], "WHERE") {
+				beforeOK := i == 0 || !isSQLIdentChar(def[i-1])
+				afterOK := i+5 == len(def) || !isSQLIdentChar(def[i+5])
+				if beforeOK && afterOK {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func foreignTableHasUniqueIndexIncludeColumnTypeChange(
+	tableDiffsByName map[string]tableDiff,
+	oldIndexesByTableName map[string][]schema.Index,
+	fk schema.ForeignKeyConstraint,
+) bool {
+	foreignTableName := fk.ForeignTable.GetName()
+	td, ok := tableDiffsByName[foreignTableName]
+	if !ok {
+		return false
+	}
+	changedCols := make(map[string]bool)
+	for _, colDiff := range td.columnsDiff.alters {
+		if columnTypeOrCollationChanged(colDiff.old, colDiff.new) {
+			changedCols[colDiff.old.Name] = true
+		}
+	}
+	if len(changedCols) == 0 {
+		return false
+	}
+	refCols, _ := extractForeignKeyReferencedColumns(fk.ConstraintDef)
+	for _, idx := range oldIndexesByTableName[foreignTableName] {
+		if !idx.IsUnique && idx.Constraint == nil {
+			continue
+		}
+		if isPartialIndexDef(idx.GetIndexDefStmt) {
+			continue
+		}
+		if indexHasChangedIncludeColumn(idx, refCols, changedCols) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildForeignKeyConstraintDiff(
+	fsg sqlVertexGenerator[schema.ForeignKeyConstraint, foreignKeyConstraintDiff],
+	addedTablesByName map[string]schema.Table,
+	tableDiffsByName map[string]tableDiff,
+	oldIndexesByTableName map[string][]schema.Index,
+	old, new schema.ForeignKeyConstraint,
+) (foreignKeyConstraintDiff, bool, error) {
 	if _, isOnNewTable := addedTablesByName[new.OwningTable.GetName()]; isOnNewTable {
 		// If the owning table is new, then it must be re-created (this occurs if the base table has been
 		// re-created). In other words, a foreign key constraint must be re-created if the owning table or referenced
@@ -2430,6 +2717,11 @@ func buildForeignKeyConstraintDiff(fsg sqlVertexGenerator[schema.ForeignKeyConst
 	}
 	if _, isReferencingNewTable := addedTablesByName[new.ForeignTable.GetName()]; isReferencingNewTable {
 		// Same as above, but for the referenced table
+		return foreignKeyConstraintDiff{}, true, nil
+	}
+	if foreignTableHasUniqueIndexIncludeColumnTypeChange(tableDiffsByName, oldIndexesByTableName, old) {
+		// Altering the type/collation of an INCLUDE (non-key) column in a unique/PK index causes
+		// PostgreSQL to rebuild the constraint/index, which fails if a foreign key depends on it.
 		return foreignKeyConstraintDiff{}, true, nil
 	}
 	fkDiff := foreignKeyConstraintDiff{
@@ -2450,6 +2742,8 @@ func buildForeignKeyConstraintDiff(fsg sqlVertexGenerator[schema.ForeignKeyConst
 }
 
 type foreignKeyConstraintSQLVertexGenerator struct {
+	// oldSchemaTablesByName is a map of table name to tables in the old schema.
+	oldSchemaTablesByName map[string]schema.Table
 	// newSchemaTablesByName is a map of table name to tables in the new schema.
 	newSchemaTablesByName map[string]schema.Table
 	// addedTablesByName is a map of table name to the added tables
@@ -2471,6 +2765,7 @@ type foreignKeyConstraintSQLVertexGenerator struct {
 
 func newForeignKeyConstraintSQLVertexGenerator(oldAndNewSchema oldAndNew[schema.Schema], tableDiffs listDiff[schema.Table, tableDiff]) sqlVertexGenerator[schema.ForeignKeyConstraint, foreignKeyConstraintDiff] {
 	return legacyToNewSqlVertexGenerator[schema.ForeignKeyConstraint, foreignKeyConstraintDiff](&foreignKeyConstraintSQLVertexGenerator{
+		oldSchemaTablesByName:                     buildSchemaObjByNameMap(oldAndNewSchema.old.Tables),
 		newSchemaTablesByName:                     buildSchemaObjByNameMap(oldAndNewSchema.new.Tables),
 		addedTablesByName:                         buildSchemaObjByNameMap(tableDiffs.adds),
 		indexInOldSchemaByTableName:               buildIndexesByTableNameMap(oldAndNewSchema.old.Indexes),
@@ -2582,8 +2877,30 @@ func (f *foreignKeyConstraintSQLVertexGenerator) GetAddAlterDependencies(con, _ 
 func (f *foreignKeyConstraintSQLVertexGenerator) GetDeleteDependencies(con schema.ForeignKeyConstraint) ([]dependency, error) {
 	deps := []dependency{
 		mustRun(f.GetSQLVertexId(con, diffTypeDelete)).before(buildTableVertexId(con.OwningTable, diffTypeDelete)),
+		mustRun(f.GetSQLVertexId(con, diffTypeDelete)).before(buildTableVertexId(con.OwningTable, diffTypeAddAlter)),
 		mustRun(f.GetSQLVertexId(con, diffTypeDelete)).before(buildTableVertexId(con.ForeignTable, diffTypeDelete)),
+		mustRun(f.GetSQLVertexId(con, diffTypeDelete)).before(buildTableVertexId(con.ForeignTable, diffTypeAddAlter)),
 	}
+	addAncestorTableAlterDeps := func(tableName schema.SchemaQualifiedName) {
+		visited := map[string]bool{tableName.GetName(): true}
+		curName := tableName.GetName()
+		for {
+			tbl, ok := f.oldSchemaTablesByName[curName]
+			if !ok || tbl.ParentTable == nil {
+				break
+			}
+			parent := *tbl.ParentTable
+			parentName := parent.GetName()
+			if visited[parentName] {
+				break
+			}
+			visited[parentName] = true
+			deps = append(deps, mustRun(f.GetSQLVertexId(con, diffTypeDelete)).before(buildTableVertexId(parent, diffTypeAddAlter)))
+			curName = parentName
+		}
+	}
+	addAncestorTableAlterDeps(con.ForeignTable)
+	addAncestorTableAlterDeps(con.OwningTable)
 	// This is the slightly lazy way of ensuring the foreign key constraint is deleted before the index it depends on is deleted
 	// We __could__ do this just for the index the fk depends on, but that's slightly more wiring than we need right now
 	// because of partitioned indexes, which are only valid when all child indexes have been built
