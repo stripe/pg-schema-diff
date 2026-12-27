@@ -74,9 +74,10 @@ func (s Statement) ToSQL() string {
 type Plan struct {
 	// Statements is the set of statements to be executed in order to migrate a database from schema A to schema B
 	Statements []Statement `json:"statements"`
-	// CurrentSchemaHash is the hash of the current schema, schema A. If you serialize this plans somewhere and
-	// plan on running them later, you should verify that the current schema hash matches the current schema hash.
-	// To get the current schema hash, you can use schema.GetPublicSchemaHash(ctx, conn)
+	// CurrentSchemaHash is the hash of schema A when the plan was generated.
+	// Before applying a saved plan, verify that schema.GetSchemaHash(ctx, conn, opts...)
+	// returns a hash that matches CurrentSchemaHash. Use the same schema inclusion
+	// and exclusion filters in opts that you used to generate the plan.
 	CurrentSchemaHash string `json:"current_schema_hash"`
 }
 
